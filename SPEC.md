@@ -1,12 +1,34 @@
 # Operating SpotCI
 
-This document defines release acceptance criteria. All commands and endpoints below are proposed interfaces.
+Design for someone who wants to run a job, see whether it worked and fix a delay. Use the shortest path that meets that goal. The examples below illustrate outcomes. Layouts, navigation, counts and command names can evolve. Treat credentials, permissions, spending limits and audit guarantees as requirements.
+
+## Defaults before settings
+
+Detect the signed-in account and available projects. Show the target and estimated resource footprint before provisioning. Ask only for missing choices or consequential consent. A new user should run a job with `runs-on: [self-hosted, spotci]` without choosing a machine type, writing rules or configuring a warm schedule.
+
+Use the [SpotCI dog](spotci.png) in the website and console identity, installation experience and favicon. Preserve its cobalt eye patch, asymmetric ears and friendly expression at small sizes. Pair it with crisp type, generous spacing, aligned job rows and restrained color. Give failures plain, direct language. Keep sales prompts on the public website.
+
+For every new control, try the task with defaults first. If most people can finish without the control, put it in the relevant detail view. Apply this to agents too. A single explanation call should usually answer a queue question. Require confirmation in proportion to impact.
+
+## Capacity that learns
+
+Start with a general-purpose worker, scale from zero on demand and retire idle capacity. Learn locally by repository, workflow and job from complete CPU, peak memory, duration, queue and concurrency observations. Keep materially different workloads separate. Learn recurring bursts to prewarm within a configured cost allowance. Default speculative spending to zero.
+
+Once enough consistent evidence exists, try a better-fitting size on a future run within the allowed range. Never downsize on missing measurements or recent memory failures. Revert on regression and wait for fresh evidence before another change. Respect pinned sizes, concurrency caps and budget limits. Leave running jobs alone.
+
+In job details, explain decisions in one line, for example “Moved to 8 GB after two memory failures.” Expand for measurements, confidence, cost assumptions and the winning rule. Let operators pin, undo or restore automatic sizing here. Test cold starts, bursts, sparse samples, changed workloads and conflicting rules with replayed histories. Verify stable sizing and bounded spend.
+
+## Cloud portability
+
+Ship Google Cloud first. Keep scheduling, learning, GitHub integration, recovery and operator views expressed in jobs, worker generations, capacity and lifecycle events. Isolate cloud SDK calls, identity verification, provisioning, queues, storage and interruption signals in provider implementations. Keep native IDs and console links available for drill-down.
+
+Use the same behavior tests with a deterministic fake and the GCP implementation. Before adding AWS, prove that a simulated provider with different instance IDs, delayed scaling and duplicate loss events can run the same job lifecycle without changing scheduler logic, workflows or MCP tools. Implement each boundary when a real operation needs it.
 
 ## First five minutes after install
 
-The installer prints the installation name, project, region, console link, agent connection link and a copyable workflow snippet. It offers a smoke job and reports the first failing prerequisite with a repair command. Measure from the start of installation with prerequisites satisfied to a completed job. Target 15 minutes including the smoke job.
+Show the selected target, a copyable workflow snippet and a smoke test. Link to the console and agent setup. Report the first failing prerequisite with a repair command. Target 15 minutes from installation start with prerequisites satisfied to a completed job.
 
-The console opens on **Overview**. The header identifies the installation, project and signed-in user. Navigation includes Jobs, Runners, Pools and Settings. A persistent **Connect agent** action opens setup for this installation.
+The console opens on **Overview**. Make the current installation and account clear. Keep **Connect agent** easy to find.
 
 | First screen | Example |
 | --- | --- |
