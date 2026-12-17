@@ -6,6 +6,8 @@ Run GitHub Actions on disposable Google Cloud Spot VMs in your own project. Foll
 
 **Design stage.** The first release will target one private repository, one regional pool, and one job per VM. The examples in the [operator and agent specification](SPEC.md) describe planned behavior.
 
+[Agent build queue](AGENTS.md)
+
 ## Open-source scope
 
 Start with one workflow label. SpotCI will learn how much capacity your jobs need, explain its choices, and let you override them. Adaptive sizing and prewarming are part of the free core.
