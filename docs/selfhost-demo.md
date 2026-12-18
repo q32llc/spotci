@@ -11,6 +11,14 @@ their durable lifecycle and retirement records. It verifies that the capped
 pool, job disks and registrations are empty, then dispatches an isolated
 intentionally failing smoke fixture and verifies the failed step and teardown.
 
+The automatic public main check uses a separate private GitHub App installed
+on the private relay repository only, with repository Actions write and
+Metadata read permissions. Configure `SPOTCI_RELAY_CLIENT_ID` as a repository
+variable and `SPOTCI_RELAY_PRIVATE_KEY` as a repository secret in
+`q32llc/spotci`. The GitHub-hosted dispatcher mints and revokes a scoped
+installation token for each run. Private relay workers receive neither the
+App key nor the installation token.
+
 For a full unattended outage drill, configure the hosted recovery environment
 described in the enterprise CI documentation. Use the dedicated pilot project
 with no active fleet or workflow runs. Set `RUN_RECOVERY_DRILL=1` explicitly

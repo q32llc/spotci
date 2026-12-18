@@ -195,7 +195,7 @@ resource "google_compute_instance_template" "worker" {
     preemptible                 = true
     automatic_restart           = false
     on_host_maintenance         = "TERMINATE"
-    instance_termination_action = "DELETE"
+    instance_termination_action = "STOP" # The MIG owns instance deletion and boot-disk cleanup.
   }
   service_account {
     email  = local.accounts.worker

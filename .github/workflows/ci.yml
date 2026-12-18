@@ -23,21 +23,30 @@ jobs:
     if: github.event_name == 'push'
     name: Core build on SpotCI via private relay
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 55
     steps:
+      - name: Mint a scoped private relay token
+        id: relay-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.SPOTCI_RELAY_CLIENT_ID }}
+          private-key: ${{ secrets.SPOTCI_RELAY_PRIVATE_KEY }}
+          owner: q32llc
+          repositories: spotci-enterprise
+          permission-actions: write
       - name: Dispatch and verify private execution
         env:
-          GH_TOKEN: ${{ secrets.SPOTCI_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ steps.relay-token.outputs.token }}
           PRIVATE_REPO: q32llc/spotci-enterprise
         shell: bash
         run: |
           set -euo pipefail
-          [[ -n "$GH_TOKEN" ]] || { echo 'Configure SPOTCI_DISPATCH_TOKEN for the private relay'; exit 1; }
+          [[ -n "$GH_TOKEN" ]] || { echo 'Private relay App token was not minted'; exit 1; }
           request="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           gh workflow run core-relay.yml --repo "$PRIVATE_REPO" --ref main \
             -f "core_sha=$GITHUB_SHA" -f "request_id=$request" >/dev/null
           run_id=
-          deadline=$((SECONDS + 3300))
+          deadline=$((SECONDS + 3120))
           while (( SECONDS < deadline )); do
             run_id=$(gh run list --repo "$PRIVATE_REPO" --workflow core-relay.yml --event workflow_dispatch \
               --limit 100 --json databaseId,displayTitle | jq -r --arg title "Core $GITHUB_SHA ($request)" \

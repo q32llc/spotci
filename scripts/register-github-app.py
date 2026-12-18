@@ -34,15 +34,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True)
     parser.add_argument("--org", required=True)
-    parser.add_argument("--webhook-url", required=True)
+    parser.add_argument("--webhook-url")
+    parser.add_argument("--relay-repo", help="Store a separate Actions-only relay App credential in this core repository")
     parser.add_argument("--name", default="SpotCI")
     parser.add_argument("--gcloud", default="gcloud")
     parser.add_argument("--result", type=Path, required=True)
     args = parser.parse_args()
-    if urlsplit(args.webhook_url).scheme != "https":
-        parser.error("HTTPS webhook URL required")
-    for name in ("spotci-github-app-key", "spotci-github-webhook-secret"):
-        command([args.gcloud, "secrets", "describe", name, "--project", args.project])
+    if args.relay_repo:
+        if args.webhook_url or args.relay_repo.split("/", 1)[0].lower() != args.org.lower():
+            parser.error("Relay mode requires a repository in the selected organization and no webhook URL")
+        command(["gh", "api", f"repos/{args.relay_repo}", "--jq", ".full_name"])
+    else:
+        if not args.webhook_url or urlsplit(args.webhook_url).scheme != "https":
+            parser.error("HTTPS webhook URL required")
+        for name in ("spotci-github-app-key", "spotci-github-webhook-secret"):
+            command([args.gcloud, "secrets", "describe", name, "--project", args.project])
     state = secrets.token_urlsafe(32)
     completed = False
     app = None
@@ -70,12 +76,17 @@ def main():
                 manifest = {
                     "name": args.name,
                     "url": "https://github.com/q32llc/spotci",
-                    "hook_attributes": {"url": args.webhook_url, "active": True},
                     "redirect_url": origin + "/callback",
                     "public": False,
-                    "default_permissions": {"actions": "read", "organization_self_hosted_runners": "write"},
-                    "default_events": ["workflow_job"],
                 }
+                if args.relay_repo:
+                    manifest["default_permissions"] = {"actions": "write"}
+                else:
+                    manifest.update({
+                        "hook_attributes": {"url": args.webhook_url, "active": True},
+                        "default_permissions": {"actions": "read", "organization_self_hosted_runners": "write"},
+                        "default_events": ["workflow_job"],
+                    })
                 action = f"https://github.com/organizations/{quote(args.org, safe='')}/settings/apps/new?{urlencode({'state': state})}"
                 self.page("Register SpotCI", f'<p>Organization {html.escape(args.org)} · Cloud project {html.escape(args.project)}</p><form method="post" action="{html.escape(action, quote=True)}"><input type="hidden" name="manifest" value="{html.escape(json.dumps(manifest), quote=True)}"><button type="submit">Create private GitHub App</button></form>')
                 return
@@ -92,13 +103,19 @@ def main():
                     app = json.loads(command(["gh", "api", "--method", "POST", f"app-manifests/{code}/conversions"]))
                 if app.get("owner", {}).get("login", "").lower() != args.org.lower():
                     raise RuntimeError("GitHub App owner does not match the selected organization")
-                store_secret(args.gcloud, args.project, "spotci-github-app-key", app["pem"])
-                store_secret(args.gcloud, args.project, "spotci-github-webhook-secret", app["webhook_secret"])
+                if args.relay_repo:
+                    command(["gh", "secret", "set", "SPOTCI_RELAY_PRIVATE_KEY", "--repo", args.relay_repo], app["pem"])
+                    command(["gh", "variable", "set", "SPOTCI_RELAY_CLIENT_ID", "--repo", args.relay_repo, "--body", app["client_id"]])
+                    destination = f"Actions secrets in {args.relay_repo}"
+                else:
+                    store_secret(args.gcloud, args.project, "spotci-github-app-key", app["pem"])
+                    store_secret(args.gcloud, args.project, "spotci-github-webhook-secret", app["webhook_secret"])
+                    destination = f"Secret Manager in project {args.project}"
                 result = {"app_id": app["id"], "slug": app["slug"], "org": args.org}
                 args.result.write_text(json.dumps(result, indent=2) + "\n")
                 url = f"https://github.com/apps/{quote(app['slug'], safe='')}/installations/new"
-                self.page("GitHub App created", f'<p>Credentials stored in project {html.escape(args.project)}.</p><p>App ID {int(app["id"])}</p><a href="{html.escape(url, quote=True)}">Install on the selected private repository</a>')
-                print(f"App {app['id']} registered; credentials stored in Secret Manager.", flush=True)
+                self.page("GitHub App created", f'<p>Credentials stored in {html.escape(destination)}.</p><p>App ID {int(app["id"])}</p><a href="{html.escape(url, quote=True)}">Install on the selected private repository</a>')
+                print(f"App {app['id']} registered; credentials stored in {destination}.", flush=True)
                 completed = True
                 app = None
             except Exception as err:
