@@ -221,6 +221,23 @@ def capped(run):
     return hold, waiting, explanation
 
 
+def preview_after_reconciliation(kind, target):
+    # Idle pools can briefly have stale observations during rollout or
+    # reconciliation. A rejected preview changes no capacity; obtain a fresh
+    # observation and a new intent rather than bypassing the backend guard.
+    def ready():
+        current = fleet()
+        if current["health"] != "healthy":
+            return None
+        try:
+            return api("/v1/operations/preview", {"kind": kind, "target": target})
+        except HTTPStatus as error:
+            if error.status == 409:
+                return None
+            raise
+    return poll(ready, "Fresh reconciliation required for operator preview", 300, interval=5)
+
+
 def get_operation(op):
     return api("/v1/operations/" + op["id"])
 
@@ -325,58 +342,87 @@ try:
         http(remote, read_token, rpc("scale_pool", {"target": pool_name, "limit": 2, "duration_seconds": 300}), expected=403)
         viewer_test = True
 
-    print("Dispatching recovery fixture and waiting for genuine capped queue", flush=True)
-    run = dispatch("recovery")
-    hold, waiting, before = poll(lambda: capped(run), "Capped recovery queue not observed", 600)
-    save(run_id=run, initial_explanation=before)
-    # Preview alone must not change persisted capacity.
-    abandoned = local_mcp("scale_pool", {"target": pool_name, "limit": 2, "duration_seconds": 300})
-    assert abandoned["status"] == "previewed" and fleet()["pool"]["limit"] == 1
-    intent = cli("operations", "preview", "scale_pool", pool_name, "--limit", "2", "--duration-seconds", "300")
-    assert waiting["id"] in intent["affected_jobs"]
-    # Commit via remote MCP, then retry the exact operation through the console API.
-    def remote_commit():
-        response = http(remote, remote_token, rpc("commit_operation", commit_body(intent, "scale")))
-        result = response.get("result", {})
-        if result.get("isError"):
-            # A lease holder or a timed-out controller can make the first response
-            # ambiguous. Retry the identical intent and key during a short window.
+    resume_evidence = env.get("SPOTCI_RECOVERY_RESUME_EVIDENCE")
+    if resume_evidence:
+        # Resume only a completed, correlated interruption whose real scale,
+        # drain and interruption evidence was captured by this same driver.
+        previous = json.loads(pathlib.Path(resume_evidence).read_text())
+        run = previous["run_id"]
+        second = previous["second_running"]
+        scale = previous["scale_commit"]
+        drain = previous["drain"]
+        observed_run = run_state(run)
+        assert observed_run["status"] == "completed" and observed_run["run_attempt"] == 2
+        assert observed_run["repository"]["full_name"].lower() == repo.lower()
+        assert observed_run["display_title"].startswith("Recovery (recovery-") and observed_run["display_title"].endswith("-recovery)")
+        assert observed_run["path"].startswith(".github/workflows/recovery-demo.yml")
+        assert second["run_id"] == run and second["repository"].lower() == repo.lower()
+        interrupted = previous["interruption"]["job"]
+        assert interrupted["id"] == second["id"] and interrupted["instance_id"] == second["instance_id"]
+        assert interrupted["status"] == "in_progress" and previous["interruption"]["group"] == pool_name
+        assert previous["initial_explanation"]["reason"] == "pool_limit"
+        assert previous["abandoned_preview"]["status"] == "previewed"
+        assert previous["scale_preview"]["id"] == scale["id"] == previous["scale_replay"]["id"]
+        assert scale["status"] == previous["scale_replay"]["status"] == "succeeded"
+        assert previous["scale_preview"]["target"] == pool_name and previous["scale_preview"]["limit"] == 2
+        assert drain["status"] == "pending" and drain["kind"] == "drain_runner"
+        assert get_operation(scale)["status"] == "expired" and get_operation(drain)["status"] == "succeeded"
+        evidence.update(previous)
+        save(resumed_from_completed_interruption=True)
+        print("Verified previously completed correlated interruption; resuming terminal proof and cancellation", flush=True)
+    else:
+        print("Dispatching recovery fixture and waiting for genuine capped queue", flush=True)
+        run = dispatch("recovery")
+        hold, waiting, before = poll(lambda: capped(run), "Capped recovery queue not observed", 600)
+        save(run_id=run, initial_explanation=before)
+        # Preview alone must not change persisted capacity.
+        abandoned = local_mcp("scale_pool", {"target": pool_name, "limit": 2, "duration_seconds": 300})
+        assert abandoned["status"] == "previewed" and fleet()["pool"]["limit"] == 1
+        intent = cli("operations", "preview", "scale_pool", pool_name, "--limit", "2", "--duration-seconds", "300")
+        assert waiting["id"] in intent["affected_jobs"]
+        # Commit via remote MCP, then retry the exact operation through the console API.
+        def remote_commit():
+            response = http(remote, remote_token, rpc("commit_operation", commit_body(intent, "scale")))
+            result = response.get("result", {})
+            if result.get("isError"):
+                # A lease holder or a timed-out controller can make the first response
+                # ambiguous. Retry the identical intent and key during a short window.
+                return None
+            return mcp_result(response)
+
+        scale = poll(remote_commit, "Remote commit was not confirmed", 45, interval=2)
+        replay = commit(intent, "scale")
+        assert scale["id"] == replay["id"] == intent["id"] and scale["status"] == replay["status"] == "succeeded"
+        save(scale_preview=intent, scale_commit=scale, scale_replay=replay, abandoned_preview=abandoned)
+        print("Temporary capacity applied. Waiting for the second disposable worker", flush=True)
+
+        def second_running():
+            values = jobs(run)
+            second = values.get("Recoverable SpotCI worker", {})
+            original = values.get("Hold original SpotCI worker", {})
+            if original.get("status") != "in_progress" or second.get("status") != "in_progress":
+                return None
+            job = api(f"/v1/jobs/{second['id']}")
+            if job["status"] == "in_progress" and job.get("instance_id") and job.get("runner_name") != original.get("runner_name"):
+                return job, original
             return None
-        return mcp_result(response)
 
-    scale = poll(remote_commit, "Remote commit was not confirmed", 45, interval=2)
-    replay = commit(intent, "scale")
-    assert scale["id"] == replay["id"] == intent["id"] and scale["status"] == replay["status"] == "succeeded"
-    save(scale_preview=intent, scale_commit=scale, scale_replay=replay, abandoned_preview=abandoned)
-    print("Temporary capacity applied. Waiting for the second disposable worker", flush=True)
+        second, original = poll(second_running, "Second worker did not start while first was busy", 300)
+        original_job = api(f"/v1/jobs/{original['id']}")
+        assert original_job["generation"] == 1 and original_job["runner_name"]
+        api("/v1/operations/preview", {"kind": "drain_runner", "target": original_job["runner_name"],
+                                      "generation": 2}, expected=409)
+        drain_intent = local_mcp("drain_runner", {"target": original_job["runner_name"], "generation": 1})
+        drain = commit(drain_intent, "drain")
+        assert drain["status"] == "pending"
+        save(second_running=second, drain=drain)
 
-    def second_running():
-        values = jobs(run)
-        second = values.get("Recoverable SpotCI worker", {})
-        original = values.get("Hold original SpotCI worker", {})
-        if original.get("status") != "in_progress" or second.get("status") != "in_progress":
-            return None
-        job = api(f"/v1/jobs/{second['id']}")
-        if job["status"] == "in_progress" and job.get("instance_id") and job.get("runner_name") != original.get("runner_name"):
-            return job, original
-        return None
-
-    second, original = poll(second_running, "Second worker did not start while first was busy", 300)
-    original_job = api(f"/v1/jobs/{original['id']}")
-    assert original_job["generation"] == 1 and original_job["runner_name"]
-    api("/v1/operations/preview", {"kind": "drain_runner", "target": original_job["runner_name"],
-                                  "generation": 2}, expected=409)
-    drain_intent = local_mcp("drain_runner", {"target": original_job["runner_name"], "generation": 1})
-    drain = commit(drain_intent, "drain")
-    assert drain["status"] == "pending"
-    save(second_running=second, drain=drain)
-
-    print("Interrupting the verified second disposable VM", flush=True)
-    interrupt_correlated_worker(run, second["id"])
-    expired = wait_operation(scale, "expired", 600)
-    assert fleet()["pool"]["limit"] == 1
-    drained = wait_operation(drain, "succeeded", 900)
-    save(scale_expired=expired, drain_completed=drained)
+        print("Interrupting the verified second disposable VM", flush=True)
+        interrupt_correlated_worker(run, second["id"])
+        expired = wait_operation(scale, "expired", 600)
+        assert fleet()["pool"]["limit"] == 1
+        drained = wait_operation(drain, "succeeded", 900)
+        save(scale_expired=expired, drain_completed=drained)
 
     print("Waiting for GitHub's observed job-specific recovery and dependent result", flush=True)
     def recovered():
@@ -396,15 +442,32 @@ try:
     first_jobs, second_jobs = jobs(run, 1), jobs(run, 2)
     assert first_jobs["Hold original SpotCI worker"]["conclusion"] == "success"
     assert first_jobs["Unrelated sibling"]["conclusion"] == "success"
-    assert set(second_jobs) == {"Recoverable SpotCI worker", "Dependent result"}
+    # GitHub can copy successful job rows into the later attempt with new
+    # IDs. The execution timestamps, runner identity and conclusion must be
+    # unchanged for those rows; only target and dependent may execute again.
+    expected = {"Recoverable SpotCI worker", "Dependent result"}
+    assert expected <= set(second_jobs)
     assert all(job["conclusion"] == "success" for job in second_jobs.values())
+    copied = set(second_jobs) - expected
+    assert copied <= set(first_jobs)
+    for name in copied:
+        original, copied_job = first_jobs[name], second_jobs[name]
+        assert original["conclusion"] == "success"
+        for field in ("started_at", "completed_at", "runner_name", "runner_id", "conclusion"):
+            assert original[field] == copied_job[field], f"Unrelated job execution changed: {name}"
+    for name in expected:
+        assert second_jobs[name]["id"] != first_jobs[name]["id"]
+        assert second_jobs[name]["started_at"] != first_jobs[name]["started_at"]
+        assert second_jobs[name]["completed_at"] != first_jobs[name]["completed_at"]
+    # The API links the job IDs reported for the entire observed attempt.
     assert set(old["recovery"]["rerun_job_ids"]) == {job["id"] for job in second_jobs.values()}
     assert second_jobs["Recoverable SpotCI worker"]["runner_name"] != second["runner_name"]
     poll(clean_pool, "Recovery fixture did not release capacity", 600)
-    save(interrupted_job=old, first_attempt=first_jobs, second_attempt=second_jobs)
+    save(interrupted_job=old, first_attempt=first_jobs, second_attempt=second_jobs,
+         reexecuted_job_names=sorted(expected), copied_job_names=sorted(copied))
 
     print("Pausing pool, verifying queued demand, then resuming and canceling a separate run", flush=True)
-    pause = commit(api("/v1/operations/preview", {"kind": "pause_pool", "target": pool_name}), "pause")
+    pause = commit(preview_after_reconciliation("pause_pool", pool_name), "pause")
     assert fleet()["pool"]["paused"]
     cancel_run = dispatch("cancel")
 
@@ -416,7 +479,7 @@ try:
 
     paused_job = poll(paused_demand, "Paused queued demand not observed", 180)
     assert clean_pool()
-    resumed = commit(api("/v1/operations/preview", {"kind": "resume_pool", "target": pool_name}), "resume")
+    resumed = commit(preview_after_reconciliation("resume_pool", pool_name), "resume")
     assert not fleet()["pool"]["paused"]
     pause = None
     holding, queued, explanation = poll(lambda: capped(cancel_run), "Resumed fixture queue not observed", 600)
@@ -444,7 +507,8 @@ try:
     result = {"revision": command("git", "rev-parse", "HEAD"), "backend": "SpotCI",
               "pool_limit_restored": 1, "instances": 0, "disks": 0, "stale_registrations": 0,
               "idempotent_commit": True, "stale_generation_denied": True, "scope_denied_live": viewer_test,
-              "recovery_attempt": 2, "rerun_job_count": 2, "unrelated_sibling_rerun": False,
+              "recovery_attempt": 2, "rerun_job_count": len(expected), "copied_job_rows": len(copied), "unrelated_sibling_rerun": False,
+              "resumed_from_completed_interruption": bool(resume_evidence),
               "cancellation_attempt": 1, "canceled_run_revived": False,
               "interfaces": ["console_api", "cli", "local_mcp", "remote_mcp"],
               "elapsed_seconds": round(time.monotonic() - started), "reproduction": "make demo-recovery"}
