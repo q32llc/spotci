@@ -19,8 +19,8 @@ cd "$build_dir"
 echo "$bundle_sha  bundle.tar.gz" | sha256sum --check
 tar --extract --gzip --file bundle.tar.gz
 bash provision.sh
-# Freeze account and instance-state writers before sanitizing the boot disk.
-for unit in google-oslogin-cache.timer google-oslogin-cache.service google-guest-agent-manager.service google-guest-compat-manager.service google-guest-agent.service google-osconfig-agent.service ssh.socket ssh.service; do
+# Freeze account, log, and shutdown seed writers before cleaning the boot disk.
+for unit in google-oslogin-cache.timer google-oslogin-cache.service google-guest-agent-manager.service google-guest-compat-manager.service google-guest-agent.service google-osconfig-agent.service ssh.socket ssh.service syslog.socket rsyslog.socket rsyslog.service systemd-random-seed.service; do
     if systemctl is-active --quiet "$unit"; then
         systemctl stop "$unit"
     fi

@@ -109,7 +109,7 @@ class ReleaseTests(unittest.TestCase):
         write('etc/passwd', passwd + 'unexpected:x:1002:1002::/home/unexpected:/bin/bash\n')
         files = ['root/.ssh/authorized_keys', 'home/ubuntu/.ssh/key', 'home/spotci-runner/.bash_history',
                  'etc/ssh/ssh_host_rsa_key', 'etc/oslogin_passwd.cache.bin', 'var/google-users.d/local',
-                 'var/google-sudoers.d/local']
+                 'var/google-sudoers.d/local', 'etc/passwd-', 'etc/shadow-', 'etc/group-', 'etc/gshadow-', 'etc/subuid-', 'etc/subgid-']
         for name in files:
             write(name, 'fixture')
         write('var/google-users.d/README', 'packaged file')
