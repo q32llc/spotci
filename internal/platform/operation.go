@@ -37,7 +37,7 @@ func (s *Server) operator(r *http.Request) (string, error) {
 		return "", errDenied
 	}
 	actor := strings.ToLower(strings.TrimSpace(r.Header.Get(contract.ActorHeader)))
-	if actor == "" || actor != s.cfg.OperatorEmail || !slices.Contains(strings.Fields(r.Header.Get(contract.ScopeHeader)), contract.WriteScope) {
+	if !contract.EmailAllowed(s.cfg.OperatorEmail, actor) || !slices.Contains(strings.Fields(r.Header.Get(contract.ScopeHeader)), contract.WriteScope) {
 		return "", errDenied
 	}
 	return actor, nil

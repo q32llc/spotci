@@ -12,6 +12,7 @@ type SizingSize = sizing.Size
 // JobSizing records the selection made when reserving capacity, the shape
 // actually assigned by GitHub, and measured evidence from that exact worker.
 type JobSizing struct {
+	IdentityBasis       string          `json:"identity_basis,omitempty"`
 	WorkloadKey         string          `json:"workload_key,omitempty"`
 	RequestedSize       string          `json:"requested_size,omitempty"`
 	ActualSize          string          `json:"actual_size,omitempty"`

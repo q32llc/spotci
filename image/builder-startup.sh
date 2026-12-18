@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-exec > >(tee -a /var/log/spotci-image-build.log /dev/ttyS0) 2>&1
+exec > /dev/ttyS0 2>&1
 trap 'echo SPOTCI_IMAGE_BUILD_FAILED; sync; poweroff' ERR
 metadata() {
     curl --fail --silent --show-error -H 'Metadata-Flavor: Google'         "http://metadata.google.internal/computeMetadata/v1/$1"
@@ -21,6 +21,17 @@ tar --extract --gzip --file bundle.tar.gz
 bash provision.sh
 cd /
 rm -rf "$build_dir"
+# Remove instance-specific state before capturing a distributable image.
+# The volatile journal override lives in /run and does not survive the build.
+mkdir -p /run/systemd/journald.conf.d
+printf '[Journal]\nStorage=volatile\n' > /run/systemd/journald.conf.d/spotci-image.conf
+systemctl restart systemd-journald
+cloud-init clean --logs --machine-id
+rm -f /etc/ssh/ssh_host_* /var/lib/systemd/random-seed
+rm -rf /var/log/journal/* /var/lib/dhcp/* /var/lib/NetworkManager/*lease*
+find /var/log -type f -exec truncate -s 0 {} +
+sync
+fstrim -a
 # Publish a unique, write-once marker only once provisioning has succeeded.
 # Request a fresh metadata token because dependency installation can take time.
 sync

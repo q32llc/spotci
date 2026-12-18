@@ -29,7 +29,11 @@ type workloadSizing struct {
 }
 
 func workloadFor(job contract.Job) (sizing.Workload, error) {
-	w := sizing.Workload{SchemaVersion: sizing.SchemaVersion, Repository: job.Repository, Workflow: fmt.Sprintf("workflow:%d", job.WorkflowID), Job: job.Name, Variant: "linux-x64-vm/commit:" + job.SHA}
+	variant := "linux-x64-vm/commit:" + job.SHA
+	if gitObjectID(job.WorkflowBlobSHA) {
+		variant = "linux-x64-vm/workflow-blob:" + strings.ToLower(job.WorkflowBlobSHA)
+	}
+	w := sizing.Workload{SchemaVersion: sizing.SchemaVersion, Repository: job.Repository, Workflow: fmt.Sprintf("workflow:%d", job.WorkflowID), Job: job.Name, Variant: variant}
 	if locations := allowedLocations(job); len(locations) > 0 {
 		w.Variant += "/locations:" + strings.Join(locations, ",")
 	}
@@ -115,6 +119,12 @@ func (s *Server) chooseSizing(j jobs, job *contract.Job, now time.Time) (string,
 	}
 	detail := jobSizing(job, now)
 	detail.WorkloadKey = decision.WorkloadKey
+	if decision.WorkloadKey != "" {
+		detail.IdentityBasis = "commit"
+		if gitObjectID(job.WorkflowBlobSHA) {
+			detail.IdentityBasis = "workflow_blob"
+		}
+	}
 	detail.RequestedSize = decision.Size.ID
 	detail.Decision = &decision
 	detail.Missing = []string{}
@@ -313,6 +323,12 @@ func (s *Server) recordSizingObservation(j jobs, job *contract.Job, w *worker, n
 		return err
 	}
 	d.WorkloadKey = state.Policy.WorkloadKey
+	if d.IdentityBasis == "" {
+		d.IdentityBasis = "commit"
+		if gitObjectID(job.WorkflowBlobSHA) {
+			d.IdentityBasis = "workflow_blob"
+		}
+	}
 	d.Missing = []string{}
 	q, start, finish := reportedTimes(*job)
 	duration, queue := time.Duration(0), time.Duration(0)

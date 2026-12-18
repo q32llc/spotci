@@ -85,6 +85,10 @@ def idle():
         return False
     for region, names in regions.items():
         for group in names:
+            target = int(command(env['GCLOUD'], 'compute', 'instance-groups', 'managed', 'describe',
+                                 group, '--region', region, '--project', env['PROJECT'], '--format=value(targetSize)'))
+            if target != 0:
+                return False
             members = json.loads(command(env['GCLOUD'], 'compute', 'instance-groups', 'managed', 'list-instances',
                                          group, '--region', region, '--project', env['PROJECT'], '--format=json'))
             if members:

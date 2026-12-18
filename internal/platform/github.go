@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -34,14 +35,18 @@ type GitHub interface {
 	Job(context.Context, int64) (contract.Job, error)
 }
 type GitHubApp struct {
-	http         *http.Client
-	key          *rsa.PrivateKey
-	cfg          Config
-	mu           sync.Mutex
-	token        string
-	expires      time.Time
-	writeToken   string
-	writeExpires time.Time
+	http               *http.Client
+	key                *rsa.PrivateKey
+	cfg                Config
+	mu                 sync.Mutex
+	token              string
+	expires            time.Time
+	writeToken         string
+	writeExpires       time.Time
+	contentsMu         sync.Mutex
+	contentsToken      string
+	contentsExpires    time.Time
+	contentsRetryAfter time.Time
 }
 
 func NewGitHubApp(cfg Config) (*GitHubApp, error) {
@@ -281,4 +286,101 @@ func (a *GitHubApp) RerunJob(ctx context.Context, id int64) error {
 		return err
 	}
 	return request(ctx, a.http, http.MethodPost, a.actionURL(fmt.Sprintf("jobs/%d/rerun", id)), token, nil, nil)
+}
+
+// WorkflowBlob is optional. The token is restricted to Contents read for the
+// selected repository; routine GitHub job/runner calls never require it.
+type workflowIdentityReader interface {
+	WorkflowBlob(context.Context, string, string) (string, error)
+}
+
+func gitObjectID(value string) bool {
+	if len(value) != 40 && len(value) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+func workflowFile(value string) (string, bool) {
+	if path, ref, found := strings.Cut(value, "@"); found {
+		if !strings.HasPrefix(ref, "refs/") && !gitObjectID(ref) {
+			return "", false
+		}
+		value = path
+	}
+	if !strings.HasPrefix(value, ".github/workflows/") {
+		return "", false
+	}
+	name := strings.TrimPrefix(value, ".github/workflows/")
+	if name == "" || strings.ContainsAny(name, "/\\?#") || strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".yml") && !strings.HasSuffix(name, ".yaml") {
+		return "", false
+	}
+	return value, true
+}
+func (a *GitHubApp) contentsAccess(ctx context.Context) (string, error) {
+	a.contentsMu.Lock()
+	defer a.contentsMu.Unlock()
+	now := time.Now()
+	if a.contentsExpires.After(now.Add(time.Minute)) {
+		return a.contentsToken, nil
+	}
+	if now.Before(a.contentsRetryAfter) {
+		return "", errors.New("optional Contents capability temporarily unavailable")
+	}
+	jwt, err := a.jwt(now)
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Token   string    `json:"token"`
+		Expires time.Time `json:"expires_at"`
+	}
+	endpoint := "https://api.github.com/app/installations/" + strconv.FormatInt(a.cfg.InstallationID, 10) + "/access_tokens"
+	err = request(ctx, a.http, http.MethodPost, endpoint, jwt, map[string]any{
+		"repositories": []string{a.cfg.Repository[strings.LastIndex(a.cfg.Repository, "/")+1:]},
+		"permissions":  map[string]string{"contents": "read"},
+	}, &out)
+	if err != nil || out.Token == "" {
+		a.contentsRetryAfter = now.Add(5 * time.Minute)
+		return "", errors.New("optional Contents read token unavailable")
+	}
+	a.contentsToken, a.contentsExpires = out.Token, out.Expires
+	return out.Token, nil
+}
+func (a *GitHubApp) WorkflowBlob(ctx context.Context, value, ref string) (string, error) {
+	path, ok := workflowFile(value)
+	if !ok || !gitObjectID(ref) {
+		return "", errors.New("workflow file or immutable source ref unavailable")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	token, err := a.contentsAccess(ctx)
+	if err != nil {
+		return "", err
+	}
+	segments := strings.Split(path, "/")
+	for i, segment := range segments {
+		segments[i] = url.PathEscape(segment)
+	}
+	endpoint := "https://api.github.com/repos/" + a.cfg.Repository + "/contents/" + strings.Join(segments, "/") + "?ref=" + url.QueryEscape(ref)
+	var out struct {
+		Path string `json:"path"`
+		Type string `json:"type"`
+		SHA  string `json:"sha"`
+	}
+	if err := request(ctx, a.http, http.MethodGet, endpoint, token, nil, &out); err != nil {
+		var status *httpError
+		if errors.As(err, &status) && (status.Status == 401 || status.Status == 403) {
+			a.contentsMu.Lock()
+			a.contentsToken = ""
+			a.contentsExpires = time.Time{}
+			a.contentsRetryAfter = time.Now().Add(5 * time.Minute)
+			a.contentsMu.Unlock()
+		}
+		return "", err
+	}
+	if out.Path != path || out.Type != "file" || !gitObjectID(out.SHA) {
+		return "", errors.New("unexpected workflow file metadata")
+	}
+	return strings.ToLower(out.SHA), nil
 }

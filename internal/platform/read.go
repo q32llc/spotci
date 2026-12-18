@@ -26,7 +26,7 @@ func summarize(job contract.Job, pool string, now time.Time) contract.JobSummary
 	out := contract.JobSummary{
 		ID: job.ID, InstallationID: job.InstallationID, Repository: job.Repository, RunID: job.RunID,
 		Attempt: job.Attempt, SHA: job.SHA, Ref: job.Ref, Name: job.Name, Status: job.Status,
-		Conclusion: job.Conclusion, CancelRequested: job.CancelRequested, Outcome: jobOutcome(job), Recovery: job.Recovery, Sizing: job.Sizing, Placement: job.Placement, WorkflowID: job.WorkflowID, Workflow: job.Workflow, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
+		Conclusion: job.Conclusion, CancelRequested: job.CancelRequested, Outcome: jobOutcome(job), Recovery: job.Recovery, Sizing: job.Sizing, Placement: job.Placement, WorkflowID: job.WorkflowID, WorkflowBlobSHA: job.WorkflowBlobSHA, Workflow: job.Workflow, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
 		RunnerName: job.RunnerName, InstanceID: job.InstanceID, Generation: job.Generation,
 		Pool: pool, ObservedAt: job.ObservedAt, ConsoleURL: fmt.Sprintf("/jobs/%d", job.ID),
 	}

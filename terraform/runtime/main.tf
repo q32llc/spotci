@@ -28,6 +28,22 @@ variable "operator_member" {
     error_message = "Specify an explicit Google user for the operator."
   }
 }
+variable "additional_operator_members" {
+  type    = set(string)
+  default = []
+  validation {
+    condition     = alltrue([for m in var.additional_operator_members : startswith(m, "user:") && length(trimprefix(m, "user:")) > 0 && !strcontains(m, ",")])
+    error_message = "Specify explicit Google user accounts for additional operators."
+  }
+}
+variable "additional_viewer_members" {
+  type    = set(string)
+  default = []
+  validation {
+    condition     = alltrue([for m in var.additional_viewer_members : startswith(m, "user:") && length(trimprefix(m, "user:")) > 0 && !strcontains(m, ",")])
+    error_message = "Specify explicit Google user accounts for additional viewers."
+  }
+}
 variable "max_capacity" {
   type    = number
   default = 2
@@ -85,14 +101,17 @@ provider "google" {
 }
 data "google_project" "target" { project_id = var.project }
 locals {
-  project_number   = data.google_project.target.number
-  controller_url   = "https://spotci-controller-${local.project_number}.${var.region}.run.app"
-  console_url      = "https://spotci-console-${local.project_number}.${var.region}.run.app"
-  mcp_origin       = "https://spotci-mcp-${local.project_number}.${var.region}.run.app"
-  additional_sizes = setsubtract(toset(["e2-highcpu-2", "e2-standard-2", "e2-standard-4", "e2-standard-8", "e2-standard-16"]), toset([var.machine_type]))
-  size_pools       = merge({ (var.machine_type) = "spotci-workers" }, { for size in local.additional_sizes : size => "spotci-workers-${size}" })
-  console_audience = "/projects/${local.project_number}/locations/${var.region}/services/spotci-console"
-  accounts         = { for role in ["webhook", "controller", "worker", "tasks", "console", "mcp"] : role => "spotci-${role}@${var.project}.iam.gserviceaccount.com" }
+  operator_emails        = join(",", sort([for m in setunion(var.additional_operator_members, var.operator_member == "" ? toset([]) : toset([var.operator_member])) : trimprefix(m, "user:")]))
+  viewer_emails          = join(",", sort([for m in setunion(var.additional_viewer_members, toset([var.viewer_member])) : trimprefix(m, "user:")]))
+  additional_iap_members = setsubtract(setunion(var.additional_operator_members, var.additional_viewer_members), toset([var.viewer_member, var.operator_member]))
+  project_number         = data.google_project.target.number
+  controller_url         = "https://spotci-controller-${local.project_number}.${var.region}.run.app"
+  console_url            = "https://spotci-console-${local.project_number}.${var.region}.run.app"
+  mcp_origin             = "https://spotci-mcp-${local.project_number}.${var.region}.run.app"
+  additional_sizes       = setsubtract(toset(["e2-highcpu-2", "e2-standard-2", "e2-standard-4", "e2-standard-8", "e2-standard-16"]), toset([var.machine_type]))
+  size_pools             = merge({ (var.machine_type) = "spotci-workers" }, { for size in local.additional_sizes : size => "spotci-workers-${size}" })
+  console_audience       = "/projects/${local.project_number}/locations/${var.region}/services/spotci-console"
+  accounts               = { for role in ["webhook", "controller", "worker", "tasks", "console", "mcp"] : role => "spotci-${role}@${var.project}.iam.gserviceaccount.com" }
   common_env = {
     PROJECT_ID                    = var.project
     REGION                        = var.region
@@ -110,16 +129,16 @@ locals {
     MCP_SERVICE_ACCOUNT           = var.enable_remote_mcp ? local.accounts.mcp : ""
     SPOTCI_DEFAULT_SIZE           = var.machine_type
     SPOTCI_SIZE_POOLS             = jsonencode(local.size_pools)
+    SPOTCI_PREWARM_BUDGET_MICROS  = tostring(var.prewarm_budget_micros)
+    SPOTCI_PREWARM_MINUTES        = tostring(var.prewarm_minutes)
+    SPOTCI_SIZE_RATES             = jsonencode(var.size_rates)
+    SPOTCI_OPERATOR_EMAIL         = local.operator_emails
+    SPOTCI_MAX_CAPACITY           = tostring(var.max_capacity)
+    HISTORY_BUCKET                = "${var.project}-spotci-history"
     SPOTCI_SECONDARY_REGION       = var.secondary_region
     SPOTCI_SECONDARY_SIZE_POOLS   = jsonencode(local.secondary_size_pools)
     SPOTCI_PRIMARY_REGION_LIMIT   = tostring(local.regional_enabled ? local.primary_effective_cap : 0)
     SPOTCI_SECONDARY_REGION_LIMIT = tostring(local.regional_enabled ? local.secondary_effective_cap : 0)
-    SPOTCI_PREWARM_BUDGET_MICROS  = tostring(var.prewarm_budget_micros)
-    SPOTCI_PREWARM_MINUTES        = tostring(var.prewarm_minutes)
-    SPOTCI_SIZE_RATES             = jsonencode(var.size_rates)
-    SPOTCI_OPERATOR_EMAIL         = trimprefix(var.operator_member, "user:")
-    SPOTCI_MAX_CAPACITY           = tostring(var.max_capacity)
-    HISTORY_BUCKET                = "${var.project}-spotci-history"
   }
 }
 
@@ -211,7 +230,7 @@ resource "google_cloud_run_v2_service" "console" {
       }
       env {
         name  = "SPOTCI_OPERATOR_EMAIL"
-        value = trimprefix(var.operator_member, "user:")
+        value = local.operator_emails
       }
       startup_probe {
         http_get { path = "/health" }
@@ -239,8 +258,8 @@ resource "google_cloud_run_v2_service" "mcp" {
           CONTROLLER_URL           = local.controller_url
           CONSOLE_URL              = local.console_url
           MCP_ORIGIN               = local.mcp_origin
-          MCP_ALLOWED_EMAIL        = trimprefix(var.viewer_member, "user:")
-          SPOTCI_OPERATOR_EMAIL    = trimprefix(var.operator_member, "user:")
+          MCP_ALLOWED_EMAIL        = local.viewer_emails
+          SPOTCI_OPERATOR_EMAIL    = local.operator_emails
           GOOGLE_OAUTH_CLIENT_FILE = "/secrets/mcp/client.json"
         }
         content {
@@ -306,6 +325,14 @@ resource "google_iap_web_cloud_run_service_iam_member" "console_operator" {
   cloud_run_service_name = google_cloud_run_v2_service.console.name
   role                   = "roles/iap.httpsResourceAccessor"
   member                 = var.operator_member
+}
+resource "google_iap_web_cloud_run_service_iam_member" "additional_console_users" {
+  for_each               = var.enable_iap ? local.additional_iap_members : toset([])
+  project                = var.project
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.console.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = each.value
 }
 resource "google_cloud_scheduler_job" "reconcile" {
   region   = var.region
@@ -433,3 +460,32 @@ output "webhook_url" { value = "${google_cloud_run_v2_service.controller["webhoo
 output "controller_url" { value = local.controller_url }
 output "console_url" { value = google_cloud_run_v2_service.console.uri }
 output "mcp_url" { value = var.enable_remote_mcp ? "${local.mcp_origin}/mcp" : null }
+
+output "installation_settings" {
+  description = "Installation options preserved across verified release changes. Keep private."
+  sensitive   = true
+  value = {
+    project                     = var.project
+    region                      = var.region
+    zone                        = var.zone
+    secondary_region            = var.secondary_region
+    secondary_zone              = var.secondary_zone
+    primary_region_limit        = var.primary_region_limit
+    secondary_region_limit      = var.secondary_region_limit
+    github_org                  = var.github_org
+    github_repository           = var.github_repository
+    github_app_id               = var.github_app_id
+    github_installation_id      = var.github_installation_id
+    github_runner_group_id      = var.github_runner_group_id
+    viewer_member               = var.viewer_member
+    operator_member             = var.operator_member
+    additional_operator_members = var.additional_operator_members
+    additional_viewer_members   = var.additional_viewer_members
+    max_capacity                = var.max_capacity
+    machine_type                = var.machine_type
+    prewarm_budget_micros       = var.prewarm_budget_micros
+    prewarm_minutes             = var.prewarm_minutes
+    size_rates                  = var.size_rates
+    enable_remote_mcp           = var.enable_remote_mcp
+  }
+}

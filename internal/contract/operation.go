@@ -1,6 +1,9 @@
 package contract
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 const (
 	ScalePool            = "scale_pool"
@@ -68,4 +71,19 @@ type AuditPage struct {
 	Events     []OperationAudit `json:"events"`
 	NextCursor string           `json:"next_cursor,omitempty"`
 	ObservedAt time.Time        `json:"observed_at"`
+}
+
+// EmailAllowed matches a verified identity against explicitly configured accounts.
+// A comma-separated allowlist retains compatibility with a single account.
+func EmailAllowed(configured, account string) bool {
+	account = strings.TrimSpace(account)
+	if account == "" {
+		return false
+	}
+	for _, candidate := range strings.Split(configured, ",") {
+		if strings.EqualFold(strings.TrimSpace(candidate), account) {
+			return true
+		}
+	}
+	return false
 }

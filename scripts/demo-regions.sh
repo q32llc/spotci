@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 request="regions-$(date -u +%Y%m%d%H%M%S)-$RANDOM"
 checkout=$(pwd -P)
 export DEMO_REQUEST="$request" DEMO_ARTIFACTS="$(realpath -m "${DEMO_ARTIFACTS:-/tmp/spotci-$request}")"
-case "$DEMO_ARTIFACTS/" in "$checkout/"*|/home/erik/work/projects/spotci/core/*|/home/erik/work/projects/spotci/enterprise/*)
+case "$DEMO_ARTIFACTS/" in "$checkout/"*)
     echo 'DEMO_ARTIFACTS must be outside repository checkouts' >&2; exit 1 ;;
 esac
 mkdir -p "$DEMO_ARTIFACTS"

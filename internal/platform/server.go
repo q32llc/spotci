@@ -543,6 +543,8 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			if in.WorkflowID == 0 {
 				in.WorkflowID = old.WorkflowID
 			}
+			in.WorkflowBlobSHA = old.WorkflowBlobSHA
+			in.WorkflowBlobChecked = old.WorkflowBlobChecked
 			if in.Workflow == "" {
 				in.Workflow = old.Workflow
 			}

@@ -26,6 +26,7 @@ type JobSummary struct {
 	Sizing          *JobSizing    `json:"sizing,omitempty"`
 	Placement       *JobPlacement `json:"placement,omitempty"`
 	WorkflowID      int64         `json:"workflow_id,omitempty"`
+	WorkflowBlobSHA string        `json:"workflow_blob_sha,omitempty"`
 	Workflow        string        `json:"workflow,omitempty"`
 	GitHubURL       string        `json:"github_url"`
 	RunnerID        int64         `json:"runner_id,omitempty"`

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/q32llc/spotci/internal/contract"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/idtoken"
 )
@@ -92,10 +93,10 @@ func randomToken() (string, error) {
 
 func (s *Server) resource() string { return s.config.Origin + "/mcp" }
 func (s *Server) role(email string) string {
-	if email != "" && s.config.OperatorEmail != "" && strings.EqualFold(s.config.OperatorEmail, email) {
+	if contract.EmailAllowed(s.config.OperatorEmail, email) {
 		return "operator"
 	}
-	if email != "" && strings.EqualFold(s.config.AllowedEmail, email) {
+	if contract.EmailAllowed(s.config.AllowedEmail, email) {
 		return "viewer"
 	}
 	return ""

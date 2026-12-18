@@ -110,6 +110,10 @@ def pool():
 
 def groups_idle():
     for group in migs:
+        target = int(command(env['GCLOUD'], 'compute', 'instance-groups', 'managed', 'describe',
+                             group, '--region', region, '--project', project, '--format=value(targetSize)'))
+        if target != 0:
+            return False
         rows = json.loads(command(env['GCLOUD'], 'compute', 'instance-groups', 'managed', 'list-instances',
                                   group, '--region', region, '--project', project, '--format=json'))
         if rows:

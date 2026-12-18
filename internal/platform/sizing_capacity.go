@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 )
@@ -21,10 +22,17 @@ func (s *Server) enrichWorkloadIdentities(ctx context.Context, v poolView) error
 	if !ok {
 		return nil
 	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	cache := map[int64]runObservation{}
+	blobs := map[string]string{}
+	identityReader, _ := s.github.(workflowIdentityReader)
 	remaining := s.hardLimit() * 2
 	for _, known := range v.Active {
-		if known.WorkflowID > 0 && known.SHA != "" {
+		if lookupCtx.Err() != nil {
+			break
+		}
+		if known.WorkflowID > 0 && known.SHA != "" && (known.WorkflowBlobChecked || known.Sizing != nil && known.Sizing.WorkloadKey != "") {
 			continue
 		}
 		run, ok := cache[known.RunID]
@@ -33,7 +41,7 @@ func (s *Server) enrichWorkloadIdentities(ctx context.Context, v poolView) error
 				continue
 			}
 			remaining--
-			observation, err := api.Run(ctx, known.RunID)
+			observation, err := api.Run(lookupCtx, known.RunID)
 			if err != nil {
 				continue
 			}
@@ -42,6 +50,17 @@ func (s *Server) enrichWorkloadIdentities(ctx context.Context, v poolView) error
 		}
 		if run.ID != known.RunID || run.WorkflowID <= 0 || run.HeadSHA == "" || known.SHA != "" && known.SHA != run.HeadSHA {
 			continue
+		}
+		cacheKey := fmt.Sprintf("%d/%s", run.WorkflowID, run.HeadSHA)
+		blob, seen := blobs[cacheKey]
+		if !seen && identityReader != nil {
+			if err := s.store.GetMeta(ctx, "SpotCIWorkflowBlob", cacheKey, &blob); err != nil || !gitObjectID(blob) {
+				blob, _ = identityReader.WorkflowBlob(lookupCtx, run.Path, run.HeadSHA)
+			}
+			if !gitObjectID(blob) {
+				blob = ""
+			}
+			blobs[cacheKey] = blob
 		}
 		if err := s.store.Update(ctx, func(st *state, j jobs) error {
 			job, err := j.Get(known.ID)
@@ -57,6 +76,16 @@ func (s *Server) enrichWorkloadIdentities(ctx context.Context, v poolView) error
 			}
 			if run.Path != "" {
 				job.Workflow = run.Path
+			}
+			// A reservation already bound to a commit remains immutable.
+			if job.Sizing == nil || job.Sizing.WorkloadKey == "" {
+				job.WorkflowBlobChecked = true
+				job.WorkflowBlobSHA = blob
+				if blob != "" {
+					if err := j.PutMeta("SpotCIWorkflowBlob", cacheKey, blob); err != nil {
+						return err
+					}
+				}
 			}
 			return j.Put(job)
 		}); err != nil {

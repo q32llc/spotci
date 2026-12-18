@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/q32llc/spotci/internal/contract"
 	"github.com/q32llc/spotci/internal/jobclient"
 	"github.com/q32llc/spotci/internal/view"
 	"google.golang.org/api/idtoken"
@@ -53,7 +54,7 @@ func main() {
 	}
 	operatorEmail := os.Getenv("SPOTCI_OPERATOR_EMAIL")
 	role := func(account string) string {
-		if operatorEmail != "" && strings.EqualFold(account, operatorEmail) {
+		if contract.EmailAllowed(operatorEmail, account) {
 			return "operator"
 		}
 		return "viewer"
