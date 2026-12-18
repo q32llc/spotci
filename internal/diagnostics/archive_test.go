@@ -99,3 +99,26 @@ func TestArchiveModifiedBytesFailInspection(t *testing.T) {
 		t.Fatal("modified archive accepted")
 	}
 }
+
+func TestExecutorTimelineKindsAndRedaction(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	scope := Scope{Since: now.Add(-time.Minute), Until: now.Add(time.Minute)}
+	kinds := []string{"executor_selected", "container_reserved", "executor_fallback", "executor_scope_mismatch", "cancellation_requested", "worker_lost"}
+	events := make([]contract.Event, 0, len(kinds)+1)
+	for _, kind := range kinds {
+		events = append(events, contract.Event{Kind: kind, At: now, Source: "controller", Detail: "private JIT registration secret"})
+	}
+	events = append(events, contract.Event{Kind: "private JIT registration secret", At: now, Source: "private source"})
+	safe := safeTimeline(events, scope)
+	if len(safe) != len(events) {
+		t.Fatalf("unexpected event count: %d", len(safe))
+	}
+	for i, kind := range kinds {
+		if safe[i].Kind != kind || safe[i].Source != "controller" || safe[i].Detail != "" {
+			t.Fatalf("unexpected sanitized event: %+v", safe[i])
+		}
+	}
+	if last := safe[len(safe)-1]; last.Kind != "unknown" || last.Source != "unknown" {
+		t.Fatalf("unknown event data retained: %+v", last)
+	}
+}
