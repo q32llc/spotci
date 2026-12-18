@@ -117,6 +117,16 @@ func registerOperations(mux *http.ServeMux, auth Authorizer, access OperatorAcce
 			return
 		}
 		p := page{Account: account, Project: project, Operate: true, Role: access.role(account), OperationKind: r.URL.Query().Get("kind"), OperationTarget: r.URL.Query().Get("target"), Generation: r.URL.Query().Get("generation")}
+		p.SelectedSize = r.URL.Query().Get("size")
+		if p.Role == "operator" {
+			if fleet, err := access.Read(r.Context(), account, "/v1/pools", nil); err == nil {
+				if pools, ok := fleet["pools"].([]any); ok && len(pools) > 0 {
+					if pool, ok := pools[0].(map[string]any); ok {
+						p.ConfiguredSizes, _ = pool["configured_sizes"].([]any)
+					}
+				}
+			}
+		}
 		render(w, p, 200)
 	})
 	mux.HandleFunc("GET /operations/{id}", func(w http.ResponseWriter, r *http.Request) {

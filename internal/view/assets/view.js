@@ -15,10 +15,16 @@ if (refresh) {
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const observations = page.querySelector("#observations, #overview");
       if (!observations) throw Error("Job evidence unavailable");
-      for (const selector of ["#observations", ".status", "#overview", "#explanation"]) {
+      for (const selector of ["#observations", ".status", "#overview", "#explanation", "#sizing"]) {
         const current = document.querySelector(selector);
         const next = page.querySelector(selector);
-        if (current && next) current.replaceWith(next);
+        if (current && next && !current.contains(document.activeElement)) {
+          if(selector==="#sizing"){
+            const details=current.querySelector("details");
+            if(details && next.querySelector("details"))next.querySelector("details").open=details.open;
+          }
+          current.replaceWith(next);
+        }
       }
       const details = document.getElementById("execution");
       const freshDetails = page.getElementById("execution");
@@ -92,6 +98,7 @@ if (form) {
   const limit = document.getElementById("op-limit");
   const duration = document.getElementById("op-duration");
   const generation = document.getElementById("op-generation");
+  const size = document.getElementById("op-size");
   const message = document.getElementById("operation-message");
   const review = document.getElementById("operation-review");
   const reviewMessage = document.getElementById("review-message");
@@ -102,7 +109,7 @@ if (form) {
   let intent, retryKey, busy = false;
   const fields = (group, enabled) => {
     group.hidden = !enabled;
-    for (const input of group.querySelectorAll("input")) {
+    for (const input of group.querySelectorAll("input,select")) {
       input.disabled = !enabled;
       input.required = enabled;
     }
@@ -119,6 +126,7 @@ if (form) {
     discard();
     fields(document.getElementById("scale-fields"), kind.value === "scale_pool");
     fields(document.getElementById("drain-fields"), kind.value === "drain_runner");
+    fields(document.getElementById("size-fields"), kind.value === "pin_size");
   };
   form.addEventListener("input", change);
   change();
@@ -139,7 +147,8 @@ if (form) {
     const entries = [
       ["Action", operation.kind], ["Target", operation.target], ["Status", operation.status],
       ["Impact", operation.message], ["Affected jobs", operation.affected_jobs?.join(", ") || "None observed"],
-      ["Limit", operation.limit], ["Duration (seconds)", operation.duration_seconds],
+      ["Limit", operation.limit], ["Duration (seconds)", operation.duration_seconds], ["Configured size", operation.size],
+      ["Next size",operation.sizing_decision?.size?.id],["Rule",operation.sizing_decision?.rule],["Reason",operation.sizing_decision?.reason],["Confidence",operation.sizing_decision?.evidence?.confidence],
       ["Generation", operation.generation], ["Intent expires", operation.expires_at], ["Scale expires", operation.scale_expires_at], ["Operation ID",operation.id]
     ];
     for (const [label, value] of entries) {
@@ -152,7 +161,7 @@ if (form) {
   const setBusy = value => {
     busy = value;
     previewButton.disabled = value;
-    for (const input of [kind, target, limit, duration, generation]) {
+    for (const input of [kind, target, limit, duration, generation, size]) {
       if (value) input.disabled = true;
     }
     if (!value) {
@@ -160,6 +169,7 @@ if (form) {
       target.disabled = false;
       fields(document.getElementById("scale-fields"), kind.value === "scale_pool");
       fields(document.getElementById("drain-fields"), kind.value === "drain_runner");
+    fields(document.getElementById("size-fields"), kind.value === "pin_size");
     }
     commit.disabled = value || !confirm.checked || !intent;
   };
@@ -170,6 +180,7 @@ if (form) {
     const body = {kind: kind.value, target: target.value.trim()};
     if (kind.value === "scale_pool") Object.assign(body, {limit: Number(limit.value), duration_seconds: Number(duration.value)});
     if (kind.value === "drain_runner") body.generation = Number(generation.value);
+    if (kind.value === "pin_size") body.size=size.value.trim();
     setBusy(true);
     message.textContent = "Checking impact…";
     try {

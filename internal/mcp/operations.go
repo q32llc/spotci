@@ -23,6 +23,9 @@ var operationTools = []operationTool{
 	{contract.ResumePool, "Preview resuming new work in a pool.", map[string]string{"target": "string"}},
 	{contract.DrainRunner, "Preview draining a worker generation after its current assignment finishes.", map[string]string{"target": "string", "generation": "integer"}},
 	{contract.CancelRun, "Preview canceling the entire GitHub workflow run, including sibling jobs.", map[string]string{"target": "string"}},
+	{contract.PinSize, "Preview pinning a future workload size using an observed job ID. Running jobs keep their existing worker.", map[string]string{"target": "string", "size": "string"}},
+	{contract.UndoSize, "Preview undoing the most recent workload sizing change using an observed job ID.", map[string]string{"target": "string"}},
+	{contract.AutoSize, "Preview restoring automatic sizing for the workload identified by an observed job ID.", map[string]string{"target": "string"}},
 	{"commit_operation", "Commit a reviewed intent only after explicit user confirmation; reuse the same idempotency key for retries.", map[string]string{"intent_id": "string", "idempotency_key": "string", "confirm": "boolean"}},
 }
 
@@ -53,7 +56,7 @@ func operationDefinitions() []any {
 	for _, tool := range operationTools {
 		properties := map[string]any{}
 		required := []string{}
-		for _, field := range []string{"target", "limit", "duration_seconds", "generation", "intent_id", "idempotency_key", "confirm"} {
+		for _, field := range []string{"target", "size", "limit", "duration_seconds", "generation", "intent_id", "idempotency_key", "confirm"} {
 			kind, ok := tool.fields[field]
 			if !ok {
 				continue
@@ -89,6 +92,8 @@ func operationSchema() map[string]any {
 		fields[name] = schema("integer")
 	}
 	fields["affected_jobs"] = arrayOf("integer")
+	fields["size"] = schema("string")
+	fields["sizing_decision"] = sizingDecisionSchema()
 	return fields
 }
 

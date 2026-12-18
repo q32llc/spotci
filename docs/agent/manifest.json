@@ -1,6 +1,6 @@
 {
   "name": "spotci",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "CI queue and worker diagnosis and confirmed operator actions",
   "transports": [
     "stdio",
@@ -44,12 +44,17 @@
     "resume_pool",
     "drain_runner",
     "cancel_run",
-    "commit_operation"
+    "commit_operation",
+    "get_sizing",
+    "pin_size",
+    "undo_size",
+    "auto_size"
   ],
   "resources": [
     "spotci://status",
     "spotci://routing",
-    "spotci://recovery"
+    "spotci://recovery",
+    "spotci://sizing"
   ],
   "prompts": [
     "queue_diagnosis",

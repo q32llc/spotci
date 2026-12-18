@@ -39,6 +39,39 @@
 {{range .Explanation.missing}}<p class="notice">{{.}}</p>{{end}}
 {{else}}<p class="muted">Explanation unavailable.</p>{{end}}
 </section>
+<section class="card" id="sizing">
+<h2>Worker sizing</h2>
+{{if .Sizing}}
+{{with .Sizing.decision}}<p><strong>{{.reason}}</strong></p>{{end}}
+<dl>
+<dt>Requested</dt><dd>{{if .Sizing.requested_size}}{{.Sizing.requested_size}}{{else}}Not observed{{end}}</dd>
+<dt>Actual</dt><dd>{{if .Sizing.actual_size}}{{.Sizing.actual_size}}{{else}}Not observed{{end}}</dd>
+<dt>Estimated job cost</dt><dd>{{sizingCost .Sizing.estimated_cost_micros}}</dd>
+</dl>
+{{with .Sizing.next_decision}}<div class="sizing-next"><h3>Next workload decision</h3><p><strong>{{.size.id}}</strong> · {{.reason}}</p></div>{{end}}
+{{if .Sizing.prewarm_reason}}<p><strong>Prewarming</strong> · {{.Sizing.prewarm_reason}}</p>{{end}}
+<details><summary>Measurements, confidence and cost assumptions</summary>
+{{with .Sizing.metrics}}<dl>
+<dt>Execution duration</dt><dd>{{sizingNumber .duration_millis 1000 "s"}}</dd>
+<dt>CPU usage</dt><dd>{{sizingCPU .}} average · {{.vcpu}} vCPU allocated</dd>
+<dt>Peak memory</dt><dd>{{sizingNumber .peak_memory_bytes 1048576 "MiB"}} / {{sizingNumber .memory_limit_bytes 1048576 "MiB"}}</dd>
+<dt>Out-of-memory events</dt><dd>{{.oom_kills}}</dd>
+</dl>{{else}}<p>No worker measurements observed.</p>{{end}}
+<p>{{if .Sizing.measurement_complete}}✓ Complete measurements{{else}}⚠ Incomplete measurements{{end}} · {{if .Sizing.concurrency}}{{.Sizing.concurrency}} concurrent jobs{{else}}Concurrency unknown{{end}}</p>
+{{with .Sizing.decision}}<h3>Job decision evidence</h3>{{template "sizing-evidence" .}}{{end}}
+{{with .Sizing.next_decision}}<h3>Next decision evidence</h3>{{template "sizing-evidence" .}}{{end}}
+<dl><dt>Estimated hourly rate</dt><dd>{{sizingRate .Sizing.hourly_rate_micros}}</dd><dt>Rate source</dt><dd>{{if .Sizing.rate_source}}{{.Sizing.rate_source}}{{else}}Unknown{{end}}</dd>
+<dt>Worker pool</dt><dd>{{if .Sizing.worker_pool}}{{.Sizing.worker_pool}}{{else}}Not observed{{end}}</dd><dt>Observed</dt><dd>{{.Sizing.observed_at}}</dd></dl>
+{{range .Sizing.missing}}<p class="notice">{{.}}</p>{{end}}
+</details>
+{{if and (eq .Role "operator") .Sizing.workload_key .Explanation (not (stale .Explanation.observed_at))}}
+<p class="muted">Sizing changes apply to future jobs of this workload. Running jobs keep their workers.</p>
+<div class="sizing-actions"><a class="button secondary" data-fresh-action href="/operate?kind=pin_size&amp;target={{.Job.ID}}">Pin a size</a>
+<a class="button secondary" data-fresh-action href="/operate?kind=undo_size&amp;target={{.Job.ID}}">Undo size change</a>
+<a class="button secondary" data-fresh-action href="/operate?kind=auto_size&amp;target={{.Job.ID}}">Restore automatic</a></div>
+{{end}}
+{{else}}<p class="muted">Sizing observations are not available for this job yet.</p>{{end}}
+</section>
 <section class="card">
 <h2>Timeline</h2>
 <p class="muted">Observed lifecycle events from GitHub and SpotCI.</p>
@@ -77,6 +110,7 @@
 <label for="op-duration">Duration in seconds</label><input id="op-duration" type="number" min="1" disabled>
 </div>
 <div id="drain-fields" hidden><label for="op-generation">Worker generation</label><input id="op-generation" type="number" min="1" value="{{.Generation}}" disabled></div>
+<div id="size-fields" hidden><label for="op-size">Configured worker size</label>{{if .ConfiguredSizes}}<select id="op-size" disabled><option value="">Select a size</option>{{range .ConfiguredSizes}}<option value="{{.id}}" {{if eq .id $.SelectedSize}}selected{{end}}>{{.id}} · {{.vcpu}} vCPU · {{.memory_mib}} MiB</option>{{end}}</select>{{else}}<input id="op-size" value="{{.SelectedSize}}" placeholder="Configured size ID" disabled>{{end}}<p class="muted">This changes future allocations for the workload identified by the job ID.</p></div>
 <button type="submit" id="preview-button">Preview impact</button>
 </form>
 <p id="operation-message" role="status" aria-live="polite"></p>
@@ -96,7 +130,7 @@
 <section class="card" id="operation-detail">
 <dl>
 <dt>Operation</dt><dd>{{.Operation.id}}</dd><dt>Status</dt><dd>{{label .Operation.status}}</dd>
-<dt>Target</dt><dd>{{.Operation.target}}</dd><dt>Message</dt><dd>{{.Operation.message}}</dd>
+<dt>Target</dt><dd>{{.Operation.target}}</dd>{{with .Operation.sizing_decision}}<dt>Future size</dt><dd>{{.size.id}}</dd><dt>Sizing rule</dt><dd>{{label .rule}}</dd><dt>Reason</dt><dd>{{.reason}}</dd>{{end}}<dt>Message</dt><dd>{{.Operation.message}}</dd>
 <dt>Actor</dt><dd>{{.Operation.actor}}</dd><dt>Updated</dt><dd>{{.Operation.updated_at}}</dd>
 <dt>Intent expires</dt><dd>{{.Operation.expires_at}}</dd>{{if .Operation.scale_expires_at}}<dt>Scale expires</dt><dd>{{.Operation.scale_expires_at}}</dd>{{end}}<dt>Affected jobs</dt><dd>{{range .Operation.affected_jobs}}<a href="/jobs/{{.}}">{{.}}</a> {{else}}None observed{{end}}</dd>
 </dl><button type="button" id="refresh-operation">Refresh status</button><p id="operation-freshness" role="status"></p></section>
@@ -114,14 +148,14 @@
 {{else if .Pool}}
 <div class="trail"><a href="/">Overview</a> / Pool</div><h1>Pool {{.Pool.id}}</h1>
 <section class="card"><dl>
-<dt>Limit</dt><dd>{{.Pool.limit}}</dd><dt>Base limit</dt><dd>{{.Pool.base_limit}}</dd><dt>Hard limit</dt><dd>{{.Pool.hard_limit}}</dd><dt>State</dt><dd>{{if .Pool.paused}}Paused{{else}}Open{{end}}</dd><dt>Running</dt><dd>{{.Pool.running}}</dd><dt>Queued</dt><dd>{{.Pool.queued}}</dd><dt>Temporary scale expiry</dt><dd>{{if .Pool.scale_expires_at}}{{.Pool.scale_expires_at}}{{else}}None{{end}}</dd>
-</dl>{{if and (eq .Role "operator") (not (stale .Pool.observed_at))}}
+<dt>Limit</dt><dd>{{.Pool.limit}}</dd><dt>Base limit</dt><dd>{{.Pool.base_limit}}</dd><dt>Hard limit</dt><dd>{{.Pool.hard_limit}}</dd><dt>State</dt><dd>{{if .Pool.paused}}Paused{{else}}Open{{end}}</dd><dt>Running</dt><dd>{{.Pool.running}}</dd><dt>Queued</dt><dd>{{.Pool.queued}}</dd><dt>Default worker size</dt><dd>{{if .Pool.default_size}}{{.Pool.default_size}}{{else}}Not observed{{end}}</dd><dt>Temporary scale expiry</dt><dd>{{if .Pool.scale_expires_at}}{{.Pool.scale_expires_at}}{{else}}None{{end}}</dd>
+</dl>{{if .Pool.configured_sizes}}<h2>Configured worker sizes</h2><ul>{{range .Pool.configured_sizes}}<li>{{.id}} · {{.vcpu}} vCPU · {{.memory_mib}} MiB · {{sizingRate .hourly_micros}}/hour estimated</li>{{end}}</ul>{{end}}{{if and (eq .Role "operator") (not (stale .Pool.observed_at))}}
 <a class="button secondary" data-fresh-action href="/operate?kind=scale_pool&amp;target={{.Pool.id}}">Preview temporary scale</a>
 {{if .Pool.paused}}<a class="button secondary" data-fresh-action href="/operate?kind=resume_pool&amp;target={{.Pool.id}}">Preview resume</a>{{else}}<a class="button secondary" data-fresh-action href="/operate?kind=pause_pool&amp;target={{.Pool.id}}">Preview pause</a>{{end}}{{end}}
 <p><a href="/audit">Audit history</a></p></section>
 {{else if .Runner}}
 <div class="trail"><a href="/">Overview</a> / Runner</div><h1>Runner {{.Runner.id}}</h1>
-<section class="card"><dl><dt>Generation</dt><dd>{{.Runner.generation}}</dd><dt>State</dt><dd>{{label .Runner.phase}}</dd><dt>Pool</dt><dd><a href="/pools/{{.Runner.pool}}">{{.Runner.pool}}</a></dd><dt>Assigned job</dt><dd>{{if .Runner.job_id}}<a href="/jobs/{{.Runner.job_id}}">{{.Runner.job_id}}</a>{{else}}None observed{{end}}</dd></dl>
+<section class="card"><dl><dt>Generation</dt><dd>{{.Runner.generation}}</dd>{{if .Runner.machine_type}}<dt>Machine type</dt><dd>{{.Runner.machine_type}}</dd>{{end}}{{if .Runner.worker_pool}}<dt>Worker pool</dt><dd>{{.Runner.worker_pool}}</dd>{{end}}<dt>State</dt><dd>{{label .Runner.phase}}</dd><dt>Pool</dt><dd><a href="/pools/{{.Runner.pool}}">{{.Runner.pool}}</a></dd><dt>Assigned job</dt><dd>{{if .Runner.job_id}}<a href="/jobs/{{.Runner.job_id}}">{{.Runner.job_id}}</a>{{else}}None observed{{end}}</dd></dl>
 {{if and (eq .Role "operator") (not (stale .Runner.observed_at))}}<a class="button secondary" data-fresh-action href="/operate?kind=drain_runner&amp;target={{.Runner.id}}&amp;generation={{.Runner.generation}}">Preview drain</a>{{end}}
 <p><a href="/audit">Audit history</a></p></section>
 {{else if .Connect}}
@@ -181,3 +215,12 @@
 </main>
 </body>
 </html>
+
+{{define "sizing-evidence"}}
+<dl><dt>Rule</dt><dd>{{label .rule}}</dd>{{if .previous}}<dt>Previous size</dt><dd>{{.previous}}</dd>{{end}}
+<dt>Selected size</dt><dd>{{.size.id}} · {{.size.vcpu}} vCPU · {{.size.memory_mib}} MiB</dd>
+<dt>Confidence</dt><dd>{{if .evidence.confidence}}{{label .evidence.confidence}}{{else}}Unknown{{end}}</dd>
+<dt>Complete observations</dt><dd>{{.evidence.complete_samples}} / {{.evidence.samples}}</dd>
+<dt>Memory failures</dt><dd>{{.evidence.memory_failures}}</dd>
+{{if .evidence.complete_samples}}<dt>Peak memory</dt><dd>{{.evidence.peak_memory_mib}} MiB</dd><dt>Average CPU</dt><dd>{{sizingNumber .evidence.average_cpu_cores 1 "cores"}}</dd><dt>Median job duration</dt><dd>{{sizingNumber .evidence.median_duration 1000000000 "s"}}</dd><dt>Median queue wait</dt><dd>{{sizingNumber .evidence.median_queue 1000000000 "s"}}</dd><dt>Median estimated cost</dt><dd>{{sizingCost .evidence.median_cost_micros}}</dd>{{end}}</dl>
+{{end}}

@@ -25,3 +25,7 @@ demo-queue:
 
 demo-recovery:
 	./scripts/demo-recovery.sh
+
+.PHONY: demo-sizing
+demo-sizing:
+	./scripts/demo-sizing.sh

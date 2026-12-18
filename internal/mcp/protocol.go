@@ -47,6 +47,7 @@ var catalog = []tool{
 	{"list_jobs", "List jobs with stable cursor pagination.", "/v1/jobs", "", []string{"repository", "run_id", "attempt", "status", "pool", "limit", "cursor"}},
 	{"explain_job", "Explain the observed state and constraints of a GitHub job. Omit job_id to diagnose the oldest waiting job.", "/v1/jobs/", "job_id", nil},
 	{"get_timeline", "Retrieve the lifecycle observations for a GitHub job.", "/v1/jobs/", "job_id", nil},
+	{"get_sizing", "Inspect selected and actual worker sizes, observations, estimated cost and the next workload decision.", "/v1/jobs/", "job_id", nil},
 	{"list_runners", "List observed workers.", "/v1/runners", "", []string{"limit", "cursor"}},
 	{"get_runner", "Retrieve an observed worker.", "/v1/runners/", "runner_id", nil},
 	{"list_pools", "List capacity pools.", "/v1/pools", "", nil},
@@ -70,6 +71,7 @@ func jobSchema() map[string]any {
 	}
 	fields["events"] = arrayOf("object")
 	fields["cancel_requested"] = schema("boolean")
+	fields["sizing"] = sizingSchema()
 	fields["recovery"] = map[string]any{"type": "object", "properties": map[string]any{"status": schema("string"), "message": schema("string"), "observed_at": schema("string"), "retry_attempt": schema("integer"), "rerun_job_ids": arrayOf("integer")}}
 	return map[string]any{"type": "object", "properties": fields}
 }
@@ -100,13 +102,18 @@ func outputSchema(name string) map[string]any {
 		add("string", "next_cursor")
 	case "list_pools":
 		fields["pools"] = arrayOf("object")
+	case "get_sizing":
+		sizingFields := sizingSchema()["properties"].(map[string]any)
+		sizingFields["console_url"] = schema("string")
+		return sizingFields
 	case "get_runner":
-		add("string", "id", "name", "instance_id", "phase", "pool", "console_url")
+		add("string", "id", "name", "instance_id", "phase", "pool", "console_url", "machine_type", "worker_pool")
 		add("integer", "generation", "job_id")
 		add("boolean", "draining")
 		fields["events"] = arrayOf("object")
 	case "get_pool":
-		add("string", "id", "source_observed_at", "console_url", "scale_expires_at")
+		add("string", "id", "source_observed_at", "console_url", "scale_expires_at", "default_size")
+		fields["configured_sizes"] = map[string]any{"type": "array", "items": sizingSizeSchema()}
 		add("boolean", "paused")
 		add("integer", "limit", "running", "queued", "worker_count", "version", "base_limit", "hard_limit")
 	case "explain_job":
@@ -162,6 +169,7 @@ func definitions() []any {
 var resources = map[string]string{
 	"spotci://status":   "Queued means admitted but not running. Running means execution has been observed. Completed means GitHub reported a terminal outcome. Missing observations are unknown. Treat observations older than 30 seconds as stale.",
 	"spotci://routing":  "Jobs with the spotci label use the configured pool. Capacity is limited by the pool cap. Use fleet_summary and explain_job to inspect the observed constraints.",
+	"spotci://sizing":   "Sizing uses complete observations of comparable workloads. Inspect requested and actual worker sizes, measurements, and the current next decision. Cost is an estimate based on the configured rate. Use the configured size range and confirm any change for future jobs.",
 	"spotci://recovery": "Inspect a job's timeline and GitHub conclusion to distinguish worker loss from workload failure. Eligible infrastructure interruptions can be recovered within a bounded policy. Intentional cancellation suppresses recovery. Inspect the observed attempt history and preview all changes before confirmation.",
 }
 var prompts = map[string]string{
@@ -194,14 +202,14 @@ func Dispatch(ctx context.Context, req Request, api Reader) Response {
 		default:
 			version = "2025-06-18"
 		}
-		res.Result = map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}, "serverInfo": map[string]string{"name": "spotci", "version": "0.3.0"}}
+		res.Result = map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}, "serverInfo": map[string]string{"name": "spotci", "version": "0.4.0"}}
 	case "ping":
 		res.Result = map[string]any{}
 	case "tools/list":
 		res.Result = map[string]any{"tools": definitions()}
 	case "resources/list":
 		list := []any{}
-		for _, uri := range []string{"spotci://status", "spotci://routing", "spotci://recovery"} {
+		for _, uri := range []string{"spotci://status", "spotci://routing", "spotci://recovery", "spotci://sizing"} {
 			list = append(list, map[string]string{"uri": uri, "name": uri, "mimeType": "text/plain"})
 		}
 		res.Result = map[string]any{"resources": list}
@@ -314,6 +322,8 @@ func call(ctx context.Context, api Reader, t tool, args map[string]json.RawMessa
 	}
 	if t.name == "explain_job" {
 		path += "/explain"
+	} else if t.name == "get_sizing" {
+		path += "/sizing"
 	}
 	value, err := api.Read(ctx, path, query)
 	if err != nil {
