@@ -71,29 +71,50 @@ instance_created=1
     --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
     --metadata "spotci-build-url=https://storage.googleapis.com/$IMAGE_BUCKET/$object,spotci-build-sha=$sha,spotci-build-marker-url=$marker_upload" \
     --metadata-from-file "startup-script=image/builder-startup.sh" >&2
-# The builder shuts down after either finishing or encountering an installation error.
+# Provisioning publishes its marker after synchronizing the disk. Guest
+# poweroff is advisory, since the instance can remain RUNNING after it returns.
 deadline=$((SECONDS + 1200))
-until [[ $("$gcloud" compute instances describe "$instance" --project "$project" --zone "$zone" --format=value\(status\)) == TERMINATED ]]; do
+completion=""
+status=""
+while :; do
+    status=$("$gcloud" compute instances describe "$instance" --project "$project" --zone "$zone" --format=value\(status\)) || status=""
+    completion=$("$gcloud" storage cat "$marker" --project "$project" 2>/dev/null) || completion=""
+    if [[ "$completion" == "$sha" || "$status" == TERMINATED ]]; then break; fi
     if (( SECONDS >= deadline )); then
-        echo 'image builder did not terminate within 20 minutes' >&2
-        exit 1
+        break
     fi
     sleep 5
 done
-completion=""
-for attempt in 1 2 3; do
-    completion=$("$gcloud" storage cat "$marker" --project "$project" 2>/dev/null) || completion=""
-    [[ "$completion" == "$sha" ]] && break
-    [[ "$attempt" == 3 ]] || sleep 2
-done
+if [[ "$completion" != "$sha" && "$status" == TERMINATED ]]; then
+    for attempt in 1 2 3; do
+        completion=$("$gcloud" storage cat "$marker" --project "$project" 2>/dev/null) || completion=""
+        [[ "$completion" == "$sha" ]] && break
+        [[ "$attempt" == 3 ]] || sleep 2
+    done
+fi
 if [[ "$completion" != "$sha" ]]; then
-    echo 'Image build failed: the VM stopped without publishing the matching completion marker.' >&2
+    echo 'Image build failed: matching completion marker was not published before shutdown or timeout.' >&2
     # Serial data can be unavailable after a VM has stopped. It is diagnostic
     # only; the completion marker establishes that installation succeeded.
     serial=$("$gcloud" compute instances get-serial-port-output "$instance" --project "$project" --zone "$zone" --port 1 2>&1) || true
     printf '%s\n' "$serial" | tail -40 >&2
     exit 1
 fi
+if [[ "$status" != TERMINATED && "$status" != STOPPING ]]; then
+    if ! "$gcloud" compute instances stop "$instance" --project "$project" --zone "$zone" --async --quiet >&2; then
+        status=$("$gcloud" compute instances describe "$instance" --project "$project" --zone "$zone" --format=value\(status\))
+        [[ "$status" == TERMINATED || "$status" == STOPPING ]] || exit 1
+    fi
+fi
+deadline=$((SECONDS + 180))
+until [[ "$status" == TERMINATED ]]; do
+    if (( SECONDS >= deadline )); then
+        echo 'Image builder failed to terminate after explicit stop.' >&2
+        exit 1
+    fi
+    sleep 5
+    status=$("$gcloud" compute instances describe "$instance" --project "$project" --zone "$zone" --format=value\(status\)) || status=""
+done
 "$gcloud" compute images create "$name" --project "$project" \
     --source-disk "$instance" --source-disk-zone "$zone" \
     --labels "spotci-build=$build_id" >&2

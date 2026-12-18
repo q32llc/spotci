@@ -41,6 +41,8 @@ type state struct {
 type jobs interface {
 	Get(id int64) (contract.Job, error)
 	Put(job contract.Job) error
+	GetWorker(name string) (worker, error)
+	PutWorker(worker) error
 }
 
 type Store interface {
@@ -69,11 +71,15 @@ func (s *Datastore) poolKey() *datastore.Key { return datastore.NameKey("SpotCIP
 func (s *Datastore) jobKey(id int64) *datastore.Key {
 	return datastore.NameKey("SpotCIJob", strconv.FormatInt(id, 10), s.poolKey())
 }
+func (s *Datastore) workerKey(name string) *datastore.Key {
+	return datastore.NameKey("SpotCIWorker", name, s.poolKey())
+}
 
 type transactionJobs struct {
 	store   *Datastore
 	tx      *datastore.Transaction
 	pending map[int64]contract.Job
+	workers map[string]worker
 }
 
 func (j *transactionJobs) Get(id int64) (contract.Job, error) {
@@ -92,6 +98,25 @@ func (j *transactionJobs) Get(id int64) (contract.Job, error) {
 	return job, err
 }
 func (j *transactionJobs) Put(job contract.Job) error { j.pending[job.ID] = job; return nil }
+func (j *transactionJobs) GetWorker(name string) (worker, error) {
+	if wr, ok := j.workers[name]; ok {
+		return wr, nil
+	}
+	var r record
+	if err := j.tx.Get(j.store.workerKey(name), &r); err != nil {
+		if errors.Is(err, datastore.ErrNoSuchEntity) {
+			return worker{}, ErrNotFound
+		}
+		return worker{}, err
+	}
+	var wr worker
+	err := json.Unmarshal(r.Data, &wr)
+	return wr, err
+}
+func (j *transactionJobs) PutWorker(wr worker) error {
+	j.workers[wr.RunnerName] = wr
+	return nil
+}
 
 func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) error {
 	_, err := s.client.RunInTransaction(ctx, func(tx *datastore.Transaction) error {
@@ -108,7 +133,7 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 		if st.Active == nil {
 			st.Active = map[int64]bool{}
 		}
-		j := &transactionJobs{store: s, tx: tx, pending: map[int64]contract.Job{}}
+		j := &transactionJobs{store: s, tx: tx, pending: map[int64]contract.Job{}, workers: map[string]worker{}}
 		if err = fn(&st, j); err != nil {
 			return err
 		}
@@ -118,6 +143,15 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 				return err
 			}
 			if _, err = tx.Put(s.jobKey(id), &record{Data: data}); err != nil {
+				return err
+			}
+		}
+		for name, wr := range j.workers {
+			data, err := json.Marshal(wr)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Put(s.workerKey(name), &record{Data: data}); err != nil {
 				return err
 			}
 		}
@@ -146,25 +180,36 @@ func (s *Datastore) GetJob(ctx context.Context, id int64) (contract.Job, error) 
 
 // MemoryStore executes identical state transitions for deterministic tests.
 type MemoryStore struct {
-	mu    sync.Mutex
-	state state
-	jobs  map[int64]contract.Job
+	mu      sync.Mutex
+	state   state
+	records memoryJobs
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{state: state{Active: map[int64]bool{}}, jobs: map[int64]contract.Job{}}
+	return &MemoryStore{state: state{Active: map[int64]bool{}}, records: memoryJobs{Jobs: map[int64]contract.Job{}, Workers: map[string]worker{}}}
 }
 
-type memoryJobs map[int64]contract.Job
+type memoryJobs struct {
+	Jobs    map[int64]contract.Job
+	Workers map[string]worker
+}
 
 func (j memoryJobs) Get(id int64) (contract.Job, error) {
-	job, ok := j[id]
+	job, ok := j.Jobs[id]
 	if !ok {
 		return job, ErrNotFound
 	}
 	return job, nil
 }
-func (j memoryJobs) Put(job contract.Job) error { j[job.ID] = job; return nil }
+func (j memoryJobs) Put(job contract.Job) error { j.Jobs[job.ID] = job; return nil }
+func (j memoryJobs) GetWorker(name string) (worker, error) {
+	wr, ok := j.Workers[name]
+	if !ok {
+		return worker{}, ErrNotFound
+	}
+	return wr, nil
+}
+func (j memoryJobs) PutWorker(wr worker) error { j.Workers[wr.RunnerName] = wr; return nil }
 func (s *MemoryStore) Update(_ context.Context, fn func(*state, jobs) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -176,7 +221,7 @@ func (s *MemoryStore) Update(_ context.Context, fn func(*state, jobs) error) err
 	if err = json.Unmarshal(data, &st); err != nil {
 		return err
 	}
-	data, err = json.Marshal(s.jobs)
+	data, err = json.Marshal(s.records)
 	if err != nil {
 		return err
 	}
@@ -188,13 +233,13 @@ func (s *MemoryStore) Update(_ context.Context, fn func(*state, jobs) error) err
 		return err
 	}
 	s.state = st
-	s.jobs = j
+	s.records = j
 	return nil
 }
 func (s *MemoryStore) GetJob(_ context.Context, id int64) (contract.Job, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return memoryJobs(s.jobs).Get(id)
+	return s.records.Get(id)
 }
 
 func withLease(ctx context.Context, store Store, owner string, now time.Time, fn func(context.Context) error) error {

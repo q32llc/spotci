@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -54,24 +55,36 @@ func (g *GCP) Observe(ctx context.Context) (Observation, error) {
 	}
 	var list struct {
 		ManagedInstances []struct {
+			Name          string `json:"name"`
 			Instance      string `json:"instance"`
 			ID            string `json:"id"`
 			CurrentAction string `json:"currentAction"`
 		} `json:"managedInstances"`
+		NextPageToken string `json:"nextPageToken"`
 	}
-	if err := request(ctx, g.http, http.MethodPost, g.group()+"/listManagedInstances", "", map[string]any{}, &list); err != nil {
+	if err := request(ctx, g.http, http.MethodPost, g.group()+"/listManagedInstances", "", nil, &list); err != nil {
 		return Observation{}, err
+	}
+	if list.NextPageToken != "" {
+		return Observation{}, fmt.Errorf("pool exceeds single-page pilot observation")
 	}
 	out := Observation{Target: group.TargetSize}
 	for _, m := range list.ManagedInstances {
-		name := m.Instance[strings.LastIndex(m.Instance, "/")+1:]
+		name := m.Name
+		if name == "" {
+			name = m.Instance[strings.LastIndex(m.Instance, "/")+1:]
+		}
 		id := m.ID
-		if id == "" && m.CurrentAction == "NONE" {
+		if id == "" && m.CurrentAction == "NONE" && m.Instance != "" {
 			var instance struct {
 				ID string `json:"id"`
 			}
 			if err := request(ctx, g.http, http.MethodGet, m.Instance, "", nil, &instance); err != nil {
-				return Observation{}, err
+				// The instance may have disappeared between the group and instance reads.
+				var status *httpError
+				if !errors.As(err, &status) || status.Status != http.StatusNotFound {
+					return Observation{}, err
+				}
 			}
 			id = instance.ID
 		}

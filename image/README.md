@@ -21,9 +21,10 @@ Required environment values:
   self-link. Otherwise the public family resolves once at the start of the build.
 
 The builder prints the resulting image self-link on stdout and writes build
-progress to stderr. It validates the matching completion marker after the VM
-stops and removes the temporary VM, its boot disk, uploaded bundle and marker
-on exit. Use a unique build ID for each selected revision.
+progress to stderr. It validates the matching completion marker, explicitly
+stops the VM if necessary, and captures the stopped disk. It removes the
+temporary VM, its boot disk, uploaded bundle and marker on exit. Use a unique
+build ID for each selected revision.
 
 The worker template supplies `spotci-controller-url` in instance metadata
 and attaches its worker-only Google identity. The privileged supervisor

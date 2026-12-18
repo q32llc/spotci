@@ -20,6 +20,10 @@ variable "github_app_id" { type = string }
 variable "github_installation_id" { type = string }
 variable "github_runner_group_id" { type = string }
 variable "viewer_member" { type = string }
+variable "enable_iap" {
+  type    = bool
+  default = true
+}
 variable "machine_type" {
   type    = string
   default = "e2-standard-2"
@@ -110,7 +114,7 @@ resource "google_cloud_run_v2_service" "console" {
   name                = "spotci-console"
   location            = var.region
   ingress             = "INGRESS_TRAFFIC_ALL"
-  iap_enabled         = true
+  iap_enabled         = var.enable_iap
   deletion_protection = false
   template {
     service_account = local.accounts.console
@@ -139,12 +143,14 @@ resource "google_cloud_run_v2_service" "console" {
   }
 }
 resource "google_cloud_run_v2_service_iam_member" "console_iap" {
+  count    = var.enable_iap ? 1 : 0
   location = var.region
   name     = google_cloud_run_v2_service.console.name
   role     = "roles/run.invoker"
   member   = "serviceAccount:service-${local.project_number}@gcp-sa-iap.iam.gserviceaccount.com"
 }
 resource "google_iap_web_cloud_run_service_iam_member" "console_viewer" {
+  count                  = var.enable_iap ? 1 : 0
   project                = var.project
   location               = var.region
   cloud_run_service_name = google_cloud_run_v2_service.console.name

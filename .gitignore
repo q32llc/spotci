@@ -7,3 +7,4 @@
 !*.example.tfvars
 .env
 artifacts/
+__pycache__/

@@ -72,3 +72,15 @@ bin/spotci mcp serve --stdio
 The CLI accepts an IAP-compatible short-lived identity token in `SPOTCI_ID_TOKEN`; programmatic Google IAP access may require configuring an allowlisted OAuth client. See [Google IAP programmatic authentication](https://cloud.google.com/iap/docs/authentication-howto).
 
 Keep the runner pool at zero when idle. The foundation retains the state and build buckets, registry, database, secrets and identities. Set a project-scoped billing budget and verify quota and idle costs before provisioning. Review the Terraform plan and the printed target before each deployment.
+
+### GitHub App registration helper
+
+The manifest flow can generate the App's credentials and upload them directly to Secret Manager. After the foundation step, run the helper with an authenticated `gh` CLI and the explicit project and organization. Open the printed loopback URL, authorize the App and install it only on the selected private repository.
+
+```sh
+python3 scripts/register-github-app.py --project my-ci-project --org my-org \
+  --webhook-url https://spotci-webhook-PROJECT_NUMBER.us-central1.run.app/webhooks/github \
+  --result /tmp/spotci-app.json
+```
+
+The result file contains the App ID and slug. To configure the independent hosted recovery identity, run `scripts/setup-recovery.sh` with `PROJECT` and `GITHUB_REPOSITORY` set, then configure the private workflow environment with the printed provider and service account.

@@ -40,18 +40,25 @@ job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs?filter=latest" 
 job_id=$(jq -er '.id' <<< "$job")
 runner=$(jq -er '.runner_name | select(length>0)' <<< "$job")
 jq -e '.conclusion == "success" and (.labels | index("spotci") != null)' <<< "$job" >/dev/null
-# A completed workflow does not establish teardown; independently query the pool.
+# Independently verify pool teardown and the durable retirement timeline.
+completed=0
 for (( i=0; i<120; i++ )); do
   target=$("$GCLOUD" compute instance-groups managed describe spotci-workers --project="$PROJECT" --region="$REGION" --format='value(targetSize)')
   members=$("$GCLOUD" compute instance-groups managed list-instances spotci-workers --project="$PROJECT" --region="$REGION" --format=json)
   disks=$("$GCLOUD" compute disks list --project="$PROJECT" --filter='name~^spotci-worker-' --format=json)
   registrations=$(gh api --paginate "orgs/${GITHUB_REPOSITORY%%/*}/actions/runners?per_page=100" --jq ".runners[] | select(.name == \"$runner\") | .id")
-  if [[ "$target" == 0 && $(jq length <<< "$members") == 0 && $(jq length <<< "$disks") == 0 && -z "$registrations" ]]; then break; fi
+  if [[ "$target" == 0 && $(jq length <<< "$members") == 0 && $(jq length <<< "$disks") == 0 && -z "$registrations" ]]; then
+    if "$output/spotci" jobs get "$job_id" --json > "$output/timeline.json" && jq -e --arg runner "$runner" '
+      .status == "completed" and .conclusion == "success" and .runner_name == $runner and (.instance_id | length > 0) and .runner_id > 0 and
+      (["queued", "booting", "running", "finished", "retired"] - [.events[].kind] | length == 0)
+    ' "$output/timeline.json" >/dev/null; then
+      completed=1
+      break
+    fi
+  fi
   sleep 5
 done
-[[ "$target" == 0 && $(jq length <<< "$members") == 0 && $(jq length <<< "$disks") == 0 && -z "$registrations" ]] || { echo 'Disposable worker, disk or registration remains' >&2; exit 1; }
-"$output/spotci" jobs get "$job_id" --json > "$output/timeline.json"
-jq -e --arg runner "$runner" '.status == "completed" and .conclusion == "success" and .runner_name == $runner and (.instance_id | length > 0) and (.events | length >= 4)' "$output/timeline.json" >/dev/null
+[[ "$completed" == 1 ]] || { echo 'Disposable teardown or durable retirement evidence is incomplete' >&2; exit 1; }
 jq -n --arg request "$request" --arg revision "$(git rev-parse HEAD)" --arg elapsed "$(( $(date +%s) - start ))" --arg job_id "$job_id" '{request:$request,revision:$revision,job_id:$job_id,elapsed_seconds:($elapsed|tonumber),target_size:0,instances:0,job_disks:0,stale_registrations:0,backend:"SpotCI"}' > "$output/result.json"
 rm -f "$output/spotci"
 printf 'Demo succeeded. Private evidence at %s\n' "$output"

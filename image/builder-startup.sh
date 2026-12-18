@@ -23,6 +23,7 @@ cd /
 rm -rf "$build_dir"
 # Publish a unique, write-once marker only once provisioning has succeeded.
 # Request a fresh metadata token because dependency installation can take time.
+sync
 token=$(metadata instance/service-accounts/default/token | jq -er .access_token)
 curl --fail --silent --show-error --retry 3 -H "Authorization: Bearer $token" \
     -H 'Content-Type: text/plain' --data-binary "$bundle_sha" "$marker_url" -o /dev/null

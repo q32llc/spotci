@@ -30,6 +30,7 @@ locals {
     webhook-datastore    = ["webhook", "roles/datastore.user"]
     controller-datastore = ["controller", "roles/datastore.user"]
     build-logs           = ["build", "roles/logging.logWriter"]
+    image-builder-logs   = ["image-builder", "roles/logging.logWriter"]
   }
 }
 

@@ -263,3 +263,52 @@ func TestAmbiguousClaimCannotRegisterTwice(t *testing.T) {
 		t.Fatal("ambiguous registration not cleaned up")
 	}
 }
+
+func TestLateAssignmentAfterRetirementCorrelatesWorker(t *testing.T) {
+	ctx := context.Background()
+	s, p, _, _ := fixture()
+	needStatus(t, signedHook(t, s, "queued", 123, "team/private", true, "", true), 202)
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	p.obs.Instances = []Instance{{ID: "11", Name: "vm-11", Action: "NONE"}}
+	s.cfg.Mode = "controller"
+	workerRequest(t, s, "boot", "11", 1)
+	claim := workerRequest(t, s, "claim", "11", 1)
+	if claim.Action != "run" {
+		t.Fatal("worker was not registered")
+	}
+	workerRequest(t, s, "exit", "11", 1)
+	for i := 0; i < 2; i++ {
+		if err := s.Reconcile(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.obs.Target != 0 {
+		t.Fatal("worker has not retired")
+	}
+	s.cfg.Mode = "webhook"
+	needStatus(t, signedHook(t, s, "in_progress", 123, "team/private", true, claim.RunnerName, true), 202)
+	needStatus(t, signedHook(t, s, "completed", 123, "team/private", true, claim.RunnerName, true), 202)
+	job, err := s.store.GetJob(ctx, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.InstanceID != "11" || job.Generation != 1 || job.RunnerID != 7 || job.Conclusion != "success" {
+		t.Fatalf("late assignment lost real VM identity: %+v", job)
+	}
+}
+
+func TestJobRefreshPreservesObservedAttempt(t *testing.T) {
+	s, _, _, _ := fixture()
+	ctx := context.Background()
+	needStatus(t, signedHook(t, s, "queued", 123, "team/private", true, "", true), 202)
+	job := contract.Job{ID: 101, InstallationID: 123, Repository: "team/private", RunID: 42, Attempt: 0, Status: "in_progress"}
+	if err := s.observeJob(ctx, job, s.now(), "github API"); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := s.store.GetJob(ctx, 101)
+	if err != nil || observed.Attempt != 1 {
+		t.Fatalf("attempt lost: %+v, %v", observed, err)
+	}
+}

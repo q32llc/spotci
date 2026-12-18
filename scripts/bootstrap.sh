@@ -35,6 +35,7 @@ if [[ ${REUSE_FOUNDATION:-0} != 1 ]]; then
     "$GCLOUD" storage buckets create "gs://$STATE_BUCKET" --project="$PROJECT" --location="$REGION" --uniform-bucket-level-access --public-access-prevention
   fi
   "$GCLOUD" storage buckets update "gs://$STATE_BUCKET" --project="$PROJECT" --versioning
+  "$GCLOUD" beta services identity create --service=iap.googleapis.com --project="$PROJECT" --quiet >/dev/null
   setup_tf terraform/foundation foundation
   apply_tf terraform/foundation -var="project=$PROJECT" -var="region=$REGION"
 else
@@ -66,17 +67,29 @@ git archive "$revision" | tar -x -C "$workspace"
 printf 'Building trusted revision %s\n' "$revision"
 (cd "$workspace" && go test -race ./...)
 registry="$REGION-docker.pkg.dev/$PROJECT/spotci"
-release_id="${revision:0:12}-$(date -u +%Y%m%d%H%M%S)"
-image_tag="$registry/service:$release_id"
-build_bucket="${PROJECT}-spotci-build"
-"$GCLOUD" builds submit "$workspace" --project="$PROJECT" --region="$REGION" --config="$workspace/cloudbuild.yaml" \
-  --substitutions="_IMAGE=$image_tag" --gcs-source-staging-dir="gs://$build_bucket/source" \
-  --service-account="projects/$PROJECT/serviceAccounts/spotci-build@$PROJECT.iam.gserviceaccount.com" --quiet
-image_digest=$("$GCLOUD" artifacts docker images describe "$image_tag" --project="$PROJECT" --format='value(image_summary.digest)')
-[[ "$image_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo 'Could not resolve deployed container digest' >&2; exit 1; }
-service_image="$registry/service@$image_digest"
-runner_image=$(cd "$workspace" && GCLOUD="$GCLOUD" IMAGE_BUCKET="$build_bucket" IMAGE_BUILDER_SERVICE_ACCOUNT="spotci-image-builder@$PROJECT.iam.gserviceaccount.com" IMAGE_SUBNETWORK=spotci-workers ./image/build.sh "$PROJECT" "$ZONE" "$release_id")
-[[ "$runner_image" == *"/images/"* ]] || { echo 'Image builder did not return an image URL' >&2; exit 1; }
+if [[ -n ${RELEASE_MANIFEST:-} ]]; then
+  manifest_revision=$(jq -er .revision "$RELEASE_MANIFEST")
+  service_image=$(jq -er .service_image "$RELEASE_MANIFEST")
+  runner_image=$(jq -er .runner_image "$RELEASE_MANIFEST")
+  [[ "$manifest_revision" == "$revision" && "$service_image" == "$registry/service@sha256:"* && "$runner_image" == *"/projects/$PROJECT/global/images/"* ]] || {
+    echo 'Artifact manifest does not match the selected revision and project.' >&2
+    exit 1
+  }
+  "$GCLOUD" artifacts docker images describe "$service_image" --project="$PROJECT" --format='value(image_summary.digest)' >/dev/null
+  "$GCLOUD" compute images describe "${runner_image##*/}" --project="$PROJECT" --format='value(selfLink)' >/dev/null
+else
+  release_id="${revision:0:12}-$(date -u +%Y%m%d%H%M%S)"
+  image_tag="$registry/service:$release_id"
+  build_bucket="${PROJECT}-spotci-build"
+  "$GCLOUD" builds submit "$workspace" --project="$PROJECT" --region="$REGION" --config="$workspace/cloudbuild.yaml" \
+    --substitutions="_IMAGE=$image_tag" --gcs-source-staging-dir="gs://$build_bucket/source" \
+    --service-account="projects/$PROJECT/serviceAccounts/spotci-build@$PROJECT.iam.gserviceaccount.com" --quiet
+  image_digest=$("$GCLOUD" artifacts docker images describe "$image_tag" --project="$PROJECT" --format='value(image_summary.digest)')
+  [[ "$image_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo 'Could not resolve deployed container digest' >&2; exit 1; }
+  service_image="$registry/service@$image_digest"
+  runner_image=$(cd "$workspace" && GCLOUD="$GCLOUD" IMAGE_BUCKET="$build_bucket" IMAGE_BUILDER_SERVICE_ACCOUNT="spotci-image-builder@$PROJECT.iam.gserviceaccount.com" IMAGE_SUBNETWORK=spotci-workers ./image/build.sh "$PROJECT" "$ZONE" "$release_id")
+  [[ "$runner_image" == *"/images/"* ]] || { echo 'Image builder did not return an image URL' >&2; exit 1; }
+fi
 if [[ ${BUILD_ONLY:-0} == 1 ]]; then
   python3 - "$revision" "$service_image" "$runner_image" <<'PYBUILD'
 import json, sys
@@ -86,6 +99,13 @@ PYBUILD
 fi
 setup_tf terraform/runtime runtime
 runtime_args=(-var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
+if [[ ${IAP_INITIAL_SETUP:-0} == 1 ]]; then
+  # The service stays IAM-private and its application denies requests without IAP.
+  apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var='enable_iap=false'
+  "$TF" -chdir=terraform/runtime output -json
+  echo 'Initial private console created. Enable IAP in Cloud Console and rerun bootstrap with IAP_INITIAL_SETUP unset.' >&2
+  exit 1
+fi
 manifest="gs://$STATE_BUCKET/releases/healthy.json"
 prior="$workspace/prior.json"
 "$GCLOUD" storage cp "$manifest" "$prior" --project="$PROJECT" >/dev/null 2>&1 || rm -f "$prior"

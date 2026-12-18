@@ -278,7 +278,11 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job := hook.Job.contract(hook.Installation.ID, hook.Repository.FullName)
-	if job.ID <= 0 || job.RunID <= 0 || job.Attempt < 0 || rank(job.Status) == 0 || hook.Action != job.Status {
+	if rank(hook.Action) == 0 {
+		w.WriteHeader(204)
+		return
+	}
+	if job.ID <= 0 || job.RunID <= 0 || job.Attempt < 0 || hook.Action != job.Status {
 		fail(w, 400, "invalid job event")
 		return
 	}
@@ -363,15 +367,21 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			}
 			in.Events = addEvent(in.Events, kind, at, source, in.Conclusion)
 		}
-		if wr := st.Worker; wr != nil && wr.RunnerName != "" && in.RunnerName == wr.RunnerName && rank(in.Status) >= 2 && (wr.Assigned == 0 || wr.Assigned == in.ID) {
-			wr.Assigned = in.ID
-			in.InstanceID = wr.InstanceID
-			in.Generation = wr.Generation
-			for _, e := range wr.Events {
-				in.Events = addEvent(in.Events, e.Kind, e.At, e.Source, e.Detail)
-			}
-			if in.Status == "completed" {
-				wr.Phase = "retire"
+		if in.RunnerName != "" && rank(in.Status) >= 2 {
+			if wr := st.Worker; wr != nil && wr.RunnerName == in.RunnerName {
+				if associateWorker(&in, wr) && in.Status == "completed" {
+					wr.Phase = "retire"
+				}
+			} else {
+				wr, err := j.GetWorker(in.RunnerName)
+				if err != nil && !errors.Is(err, ErrNotFound) {
+					return err
+				}
+				if err == nil && associateWorker(&in, &wr) {
+					if err := j.PutWorker(wr); err != nil {
+						return err
+					}
+				}
 			}
 		}
 		if in.Status == "completed" {
@@ -381,6 +391,24 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 		}
 		return j.Put(in)
 	})
+}
+func associateWorker(job *contract.Job, wr *worker) bool {
+	if wr.Assigned != 0 && wr.Assigned != job.ID {
+		return false
+	}
+	if wr.RunnerID != 0 && job.RunnerID != 0 && wr.RunnerID != job.RunnerID {
+		return false
+	}
+	wr.Assigned = job.ID
+	job.InstanceID = wr.InstanceID
+	job.Generation = wr.Generation
+	if job.RunnerID == 0 {
+		job.RunnerID = wr.RunnerID
+	}
+	for _, e := range wr.Events {
+		job.Events = addEvent(job.Events, e.Kind, e.At, e.Source, e.Detail)
+	}
+	return true
 }
 func randomOwner() string {
 	return rand.Text()

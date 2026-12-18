@@ -181,6 +181,13 @@ func (s *Server) finishWorker(ctx context.Context, wr *worker, now time.Time, de
 		if err := recordWorkerEvent(st.Worker, j, "retired", now, "controller", detail); err != nil {
 			return err
 		}
+		if st.Worker.RunnerName != "" {
+			// Keep the non-secret worker history after retirement so a delayed
+			// GitHub assignment can still correlate the job with its real VM.
+			if err := j.PutWorker(*st.Worker); err != nil {
+				return err
+			}
+		}
 		st.Worker = nil
 		st.Candidate = 0
 		st.RequestedAt = time.Time{}
