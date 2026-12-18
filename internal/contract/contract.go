@@ -77,12 +77,24 @@ type WorkerResponse struct {
 	RunnerName string `json:"runner_name,omitempty"`
 }
 
-// Recovery describes an observed job-specific recovery attempt. IDs identify
-// the jobs GitHub reported in that attempt, including dependent jobs.
+// Recovery describes an observed job-specific recovery attempt.
 type Recovery struct {
-	Status       string    `json:"status"`
-	RetryAttempt int       `json:"retry_attempt,omitempty"`
-	RerunJobIDs  []int64   `json:"rerun_job_ids,omitempty"`
-	ObservedAt   time.Time `json:"observed_at"`
-	Message      string    `json:"message"`
+	Status       string `json:"status"`
+	RetryAttempt int    `json:"retry_attempt,omitempty"`
+	// RerunJobIDs preserves the original wire meaning: all job metadata IDs
+	// reported for the GitHub attempt, including carried-forward results.
+	RerunJobIDs []int64              `json:"rerun_job_ids,omitempty"`
+	Attribution *RecoveryAttribution `json:"attribution,omitempty"`
+	ObservedAt  time.Time            `json:"observed_at"`
+	Message     string               `json:"message"`
+}
+
+// RecoveryAttribution separates GitHub attempt metadata from observed executions.
+// An unresolved row cannot establish whether a job executed again.
+type RecoveryAttribution struct {
+	Status               string  `json:"status"` // complete, partial, unclassified
+	AttemptJobIDs        []int64 `json:"attempt_job_ids"`
+	ExecutedJobIDs       []int64 `json:"executed_job_ids"`
+	CarriedForwardJobIDs []int64 `json:"carried_forward_job_ids"`
+	UnresolvedJobIDs     []int64 `json:"unresolved_job_ids"`
 }

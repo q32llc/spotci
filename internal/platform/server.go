@@ -336,7 +336,7 @@ func (s *Server) jobHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "sizing unavailable")
 		return
 	}
-	writeJSON(w, job)
+	writeJSON(w, representRecovery(job))
 }
 
 type githubJob struct {

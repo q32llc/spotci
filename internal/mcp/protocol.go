@@ -82,8 +82,16 @@ func jobSchema() map[string]any {
 	}
 	execution["measurements_complete"] = schema("boolean")
 	fields["execution"] = objectSchema(execution)
-	fields["recovery"] = map[string]any{"type": "object", "properties": map[string]any{"status": schema("string"), "message": schema("string"), "observed_at": schema("string"), "retry_attempt": schema("integer"), "rerun_job_ids": arrayOf("integer")}}
+	fields["recovery"] = map[string]any{"type": "object", "properties": map[string]any{"status": schema("string"), "message": schema("string"), "observed_at": schema("string"), "retry_attempt": schema("integer"), "rerun_job_ids": arrayOf("integer"), "attribution": recoveryAttributionSchema()}}
 	return map[string]any{"type": "object", "properties": fields}
+}
+
+func recoveryAttributionSchema() map[string]any {
+	return objectSchema(map[string]any{
+		"status": schema("string"), "attempt_job_ids": arrayOf("integer"),
+		"executed_job_ids": arrayOf("integer"), "carried_forward_job_ids": arrayOf("integer"),
+		"unresolved_job_ids": arrayOf("integer"),
+	})
 }
 
 func outputSchema(name string) map[string]any {
