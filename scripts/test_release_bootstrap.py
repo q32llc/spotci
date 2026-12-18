@@ -57,6 +57,7 @@ esac
 set -eu
 case "$2" in
   init|plan|apply) exit 0 ;;
+  show) echo '{"values":{"root_module":{"resources":[{"type":"google_cloud_tasks_queue","name":"reconcile","values":{"name":"spotci-reconcile"}}]}}}' ;;
   output)
     if [[ "${4:-}" == installation_settings ]]; then cat "$MOCK_SETTINGS"
     else jq '{installation_settings: {value:.}}' "$MOCK_SETTINGS"; fi ;;

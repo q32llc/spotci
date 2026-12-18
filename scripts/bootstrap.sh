@@ -36,9 +36,11 @@ if [[ ${REUSE_FOUNDATION:-0} != 1 ]]; then
   "$GCLOUD" storage buckets update "gs://$STATE_BUCKET" --project="$PROJECT" --versioning
   "$GCLOUD" beta services identity create --service=iap.googleapis.com --project="$PROJECT" --quiet >/dev/null
   setup_tf terraform/foundation foundation
-  apply_tf terraform/foundation -var="project=$PROJECT" -var="region=$REGION"
+  select_reconcile_queue
+  apply_tf terraform/foundation -var="project=$PROJECT" -var="region=$REGION" -var="reconcile_queue_name=$SPOTCI_RECONCILE_QUEUE_NAME"
 else
   setup_tf terraform/foundation foundation
+  select_reconcile_queue
   "$TF" -chdir=terraform/foundation output -json >/dev/null
 fi
 if [[ ${FOUNDATION_ONLY:-0} == 1 ]]; then
@@ -183,7 +185,18 @@ healthy() {
     [[ $("$GCLOUD" run services describe "$name" --project="$PROJECT" --region="$REGION" --format=json | jq -r '.status.conditions[] | select(.type=="Ready") | .status') == True ]] || return 1
   done
 }
-if ! apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var="enable_remote_mcp=$remote_mcp" || ! healthy "$remote_mcp"; then
+apply_runtime() {
+  local log="$workspace/runtime-apply.log"
+  if apply_tf terraform/runtime "$@" 2>&1 | tee "$log"; then return 0; fi
+  if grep -Eq 'Error retrieving IAM policy for iap webcloudrunservice.*Error 404|oauth2: cannot fetch token: (502|503|504)' "$log"; then
+    echo 'Retrying transient IAP or Google authentication failure.' >&2
+    sleep 15
+    apply_tf terraform/runtime "$@"
+  else
+    return 1
+  fi
+}
+if ! apply_runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var="enable_remote_mcp=$remote_mcp" || ! healthy "$remote_mcp"; then
   echo 'Release deployment failed.' >&2
   if [[ -f "$prior" ]]; then
     old_service=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["service_image"])' "$prior")

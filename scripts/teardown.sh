@@ -44,7 +44,7 @@ idle_workers() {
     [[ "$target" == 0 ]] || return 1
     if ! jq -e 'type=="array" and length==0' <<< "$workers" >/dev/null; then return 1; fi
   done <<< "$descriptors"
-  disks=$("$GCLOUD" compute disks list --project="$PROJECT" --filter='name~^spotci-(worker|container-host)-' --format=json) || return 2
+  disks=$("$GCLOUD" compute disks list --project="$PROJECT" --filter='name~"^spotci-(worker|container-host)-"' --format=json) || return 2
   jq -e 'type=="array" and length==0' <<< "$disks" >/dev/null
 }
 # Disable opted-in speculation before the idle gate. Running workers keep
@@ -102,12 +102,14 @@ if ! jq -e 'length==0' <<< "$remaining" >/dev/null || ! idle_workers; then
 fi
 "$TF" -chdir=terraform/foundation init -input=false -reconfigure -backend-config="bucket=$bucket" -backend-config=prefix=foundation
 if [[ "$retention" == archive ]]; then
+  active_queue=$(foundation_queue_name)
+  active_queue=${active_queue:-${SPOTCI_RECONCILE_QUEUE_NAME:-spotci-reconcile}}
   # Preserve state, database, history, secrets, and artifact storage while removing
   # the idle network and queue. The exact retained
   # Terraform resources stay in state so a later install can restore the rest.
   "$TF" -chdir=terraform/foundation plan -destroy -input=false -out="$workspace/foundation.plan" \
     -target=google_cloud_tasks_queue.reconcile -target=google_compute_subnetwork.worker \
-    -target=google_compute_network.worker -var="project=$PROJECT" -var="region=$REGION"
+    -target=google_compute_network.worker -var="project=$PROJECT" -var="region=$REGION" -var="reconcile_queue_name=$active_queue"
   "$TF" -chdir=terraform/foundation apply -input=false "$workspace/foundation.plan"
 fi
 foundation_state=$("$TF" -chdir=terraform/foundation show -json)
