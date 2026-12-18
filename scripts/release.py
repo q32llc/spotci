@@ -46,9 +46,18 @@ def validate(manifest):
         raise ValueError('Invalid archive digest')
 
 
+def neutral_metadata(member):
+    member.uid = member.gid = 0
+    member.uname = member.gname = ''
+    member.mode = 0o755 if member.mode & 0o111 else 0o644
+    return member
+
+
 def package(args):
     destination = Path(args.output).resolve()
     destination.mkdir(parents=True, exist_ok=True)
+    if any(destination.iterdir()):
+        raise ValueError('Choose a new empty release staging directory')
     revision = run('git', '-C', str(ROOT), 'rev-parse', '--verify', args.revision + '^{commit}', capture_output=True, text=True).stdout.strip()
     with tempfile.TemporaryDirectory() as temp:
         workspace = Path(temp)
@@ -68,6 +77,9 @@ def package(args):
             target.mkdir(parents=True)
             for tf in (source / 'terraform' / name).glob('*.tf'):
                 shutil.copy2(tf, target / tf.name)
+            lock = source / 'terraform' / name / '.terraform.lock.hcl'
+            if lock.is_file():
+                shutil.copy2(lock, target / lock.name)
         (payload / 'scripts').mkdir()
         for name in ('bootstrap.sh', 'register-github-app.py', 'setup-recovery.sh', 'teardown.sh', 'runtime-settings.sh'):
             script = source / 'scripts' / name
@@ -89,7 +101,7 @@ def package(args):
         with tarfile.open(destination / ARCHIVE, 'w:gz') as tar:
             for file in sorted(payload.rglob('*')):
                 if file.is_file():
-                    tar.add(file, arcname=file.relative_to(payload), recursive=False)
+                    tar.add(file, arcname=file.relative_to(payload), recursive=False, filter=neutral_metadata)
     manifest = {'schema': 1, 'version': args.version, 'revision': revision, 'service_image': args.service_image,
                 'runner_image': args.runner_image, 'runner_image_id': args.runner_image_id,
                 'archive_sha256': digest(destination / ARCHIVE)}

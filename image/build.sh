@@ -54,8 +54,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cd "$repo"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$directory/spotci-supervisor" ./cmd/supervisor
-cp image/{provision.sh,runner.env,spotci-supervisor.service,spotci-worker-isolate} "$directory"
-tar -C "$directory" -czf "$directory/bundle.tar.gz" provision.sh runner.env spotci-supervisor.service spotci-worker-isolate spotci-supervisor
+cp image/{provision.sh,sanitize.sh,runner.env,spotci-supervisor.service,spotci-worker-isolate} "$directory"
+tar -C "$directory" -czf "$directory/bundle.tar.gz" provision.sh sanitize.sh runner.env spotci-supervisor.service spotci-worker-isolate spotci-supervisor
 sha=$(sha256sum "$directory/bundle.tar.gz" | cut -d' ' -f1)
 "$gcloud" storage cp "$directory/bundle.tar.gz" "$uri" --project "$project" >&2
 bundle_uploaded=1
@@ -69,7 +69,7 @@ instance_created=1
     --machine-type e2-standard-2 --image "$base" --subnet "$subnet" --boot-disk-size 20GB \
     --service-account "$IMAGE_BUILDER_SERVICE_ACCOUNT" --scopes cloud-platform \
     --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
-    --metadata "spotci-build-url=https://storage.googleapis.com/$IMAGE_BUCKET/$object,spotci-build-sha=$sha,spotci-build-marker-url=$marker_upload" \
+    --metadata "spotci-build-url=https://storage.googleapis.com/$IMAGE_BUCKET/$object,spotci-build-sha=$sha,spotci-build-marker-url=$marker_upload,block-project-ssh-keys=true,enable-oslogin=TRUE" \
     --metadata-from-file "startup-script=image/builder-startup.sh" >&2
 # Provisioning publishes its marker after synchronizing the disk. Guest
 # poweroff is advisory, since the instance can remain RUNNING after it returns.
