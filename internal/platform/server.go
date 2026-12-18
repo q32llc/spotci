@@ -42,7 +42,7 @@ func ConfigFromEnv() (Config, error) {
 	if c.Project == "" || c.Region == "" || c.Pool == "" || c.ControllerURL == "" || c.Queue == "" || c.TaskSA == "" || c.InstallationID <= 0 || c.Org == "" || !strings.HasPrefix(strings.ToLower(c.Repository), strings.ToLower(c.Org)+"/") {
 		return c, errors.New("missing or invalid required installation settings")
 	}
-	if c.Containers.Enabled && c.Containers.ServiceAccount == c.WorkerSA {
+	if c.Containers.Enabled && (c.Containers.ServiceAccount == c.WorkerSA || c.Containers.ServiceAccount == c.TaskSA || c.Containers.ServiceAccount == c.APISA || c.Containers.ServiceAccount == c.MCPSA || c.Containers.ServiceAccount == "spotci-controller@"+c.Project+".iam.gserviceaccount.com" || c.Containers.ServiceAccount == "spotci-webhook@"+c.Project+".iam.gserviceaccount.com") {
 		return c, errors.New("container hosts require a distinct service account")
 	}
 	if c.Mode == "controller" && (c.WorkerSA == "" || c.APISA == "" || c.AppID == "" || c.PrivateKeyFile == "" || c.RunnerGroupID <= 0) {

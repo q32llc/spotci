@@ -164,11 +164,11 @@ type firewallRule struct {
 }
 
 func firewallRules(n names) []firewallRule {
-	rules := []firewallRule{{iptablesPath, "DOCKER-USER", []string{"-i", n.bridge, "-o", "sc+", "-j", "REJECT"}}, {iptablesPath, "INPUT", []string{"-i", n.bridge, "-j", "REJECT"}}, {ip6tablesPath, "INPUT", []string{"-i", n.bridge, "-j", "REJECT"}}, {ip6tablesPath, "FORWARD", []string{"-i", n.bridge, "-j", "REJECT"}}}
+	rules := []firewallRule{{iptablesPath, "FORWARD", []string{"-i", n.bridge, "-o", "sc+", "-j", "REJECT"}}, {iptablesPath, "DOCKER-USER", []string{"-i", n.bridge, "-o", "sc+", "-j", "REJECT"}}, {iptablesPath, "INPUT", []string{"-i", n.bridge, "-j", "REJECT"}}, {ip6tablesPath, "INPUT", []string{"-i", n.bridge, "-j", "REJECT"}}, {ip6tablesPath, "FORWARD", []string{"-i", n.bridge, "-j", "REJECT"}}}
 	// Deny metadata, host-private networks, sibling container subnets and
 	// non-routable destinations while allowing public GitHub traffic.
 	for _, cidr := range []string{"169.254.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "0.0.0.0/8", "224.0.0.0/4"} {
-		rules = append(rules, firewallRule{iptablesPath, "DOCKER-USER", []string{"-i", n.bridge, "-d", cidr, "-j", "REJECT"}})
+		rules = append(rules, firewallRule{iptablesPath, "FORWARD", []string{"-i", n.bridge, "-d", cidr, "-j", "REJECT"}}, firewallRule{iptablesPath, "DOCKER-USER", []string{"-i", n.bridge, "-d", cidr, "-j", "REJECT"}})
 	}
 	return rules
 }

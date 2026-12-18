@@ -32,6 +32,9 @@ func ensureContainerState(st *state) {
 	if st.ContainerAbsent == nil {
 		st.ContainerAbsent = map[string]time.Time{}
 	}
+	if st.ContainerHostSeen == nil {
+		st.ContainerHostSeen = map[string]time.Time{}
+	}
 }
 
 func (s *Server) resolveExecutionChoices(ctx context.Context) error {
@@ -116,6 +119,13 @@ func containerRunnerName(i executor.Identity) string {
 
 func (s *Server) containerPoll(ctx context.Context, host ContainerHostConfig, known []contract.ContainerIdentity) (contract.ContainerResponse, error) {
 	out := contract.ContainerResponse{Action: "wait"}
+	if err := s.store.Update(ctx, func(st *state, _ jobs) error {
+		ensureContainerState(st)
+		st.ContainerHostSeen[host.ID] = s.now()
+		return nil
+	}); err != nil {
+		return out, err
+	}
 	if err := s.reapMissingContainerSlots(ctx, host, known); err != nil {
 		return out, err
 	}
@@ -505,9 +515,15 @@ func (s *Server) reconcileContainerHost(ctx context.Context) error {
 		}
 	}
 	active := false
+	var requested time.Time
+	seen := map[string]time.Time{}
 	if err = s.store.Update(ctx, func(st *state, _ jobs) error {
 		ensureContainerState(st)
 		active = len(st.ContainerRegistrations) > 0
+		requested = st.ContainerRequestedAt
+		for id, at := range st.ContainerHostSeen {
+			seen[id] = at
+		}
 		return nil
 	}); err != nil {
 		return err
@@ -528,13 +544,39 @@ func (s *Server) reconcileContainerHost(ctx context.Context) error {
 		}
 	}
 	if demand || active {
+		now := s.now()
 		if observed.Target == 0 && len(observed.Instances) == 0 && !active {
+			if err = s.store.Update(ctx, func(st *state, _ jobs) error {
+				st.ContainerRequestedAt = now
+				st.ContainerHostSeen = map[string]time.Time{}
+				return nil
+			}); err != nil {
+				return err
+			}
 			return s.containerProvider.Resize(ctx, 1)
+		}
+		if demand && !active && observed.Target == 1 {
+			if requested.IsZero() {
+				return s.store.Update(ctx, func(st *state, _ jobs) error { st.ContainerRequestedAt = now; return nil })
+			}
+			if now.Sub(requested) > 8*time.Minute {
+				if len(observed.Instances) == 0 {
+					return s.containerProvider.Resize(ctx, 0)
+				}
+				instance := observed.Instances[0]
+				if now.Sub(seen[instance.ID]) > 5*time.Minute && (instance.Action == "NONE" || instance.Action == "") {
+					return s.containerProvider.Delete(ctx, instance)
+				}
+			}
 		}
 		return nil
 	}
 	if observed.Target == 0 {
-		return nil
+		return s.store.Update(ctx, func(st *state, _ jobs) error {
+			st.ContainerRequestedAt = time.Time{}
+			st.ContainerHostSeen = map[string]time.Time{}
+			return nil
+		})
 	}
 	if len(observed.Instances) == 0 {
 		return s.containerProvider.Resize(ctx, 0)
@@ -598,8 +640,16 @@ func (s *Server) recoverAbsentContainerHosts(ctx context.Context, observed Obser
 				return err
 			}
 			if job.Execution != nil && job.Execution.SlotID == registration.Identity.Key() {
-				job.Execution.Outcome = "interrupted"
-				job.Events = addEvent(job.Events, "loss_unknown", now, "controller", "Managed container host disappeared; recovery requires a new authorized job attempt")
+				if slot.RuntimeID == "" && job.Status == "queued" {
+					job.Execution.Mode = executor.VM
+					job.Execution.Reason = "Managed container host disappeared before starting the slot; using a disposable VM."
+					job.Execution.SlotID = ""
+					job.Execution.HostID = ""
+					job.Execution.Generation = 0
+				} else {
+					job.Execution.Outcome = "interrupted"
+					job.Events = addEvent(job.Events, "loss_unknown", now, "controller", "Managed container host disappeared; recovery requires a new authorized job attempt")
+				}
 			}
 			delete(st.ContainerRegistrations, registration.Identity.Key())
 			delete(st.ContainerLedger.Slots, registration.Identity.Key())

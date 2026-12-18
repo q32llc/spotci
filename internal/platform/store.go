@@ -34,6 +34,8 @@ type state struct {
 	ContainerLedger        executor.Ledger
 	ContainerRegistrations map[string]containerRegistration
 	ContainerAbsent        map[string]time.Time
+	ContainerRequestedAt   time.Time
+	ContainerHostSeen      map[string]time.Time
 	Active                 map[int64]bool
 	ObservedAt             time.Time
 	Worker                 *worker

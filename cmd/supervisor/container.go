@@ -25,6 +25,7 @@ type sharedHost struct {
 	journal    string
 	mu         sync.Mutex
 	slots      map[string]executor.Handle
+	active     map[string]bool
 	workers    sync.WaitGroup
 }
 
@@ -172,6 +173,7 @@ func (h *sharedHost) recover(ctx context.Context) error {
 
 func (h *sharedHost) runSlot(ctx context.Context, assignment contract.ContainerAssignment, jit string) {
 	defer h.workers.Done()
+	defer func() { h.mu.Lock(); delete(h.active, localSlot(assignment.Identity).Key()); h.mu.Unlock() }()
 	identity := localSlot(assignment.Identity)
 	wire := wireSlot(identity)
 	handle := executor.Handle{Identity: identity}
@@ -266,7 +268,7 @@ func (s *supervisor) runSharedHost(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	host := &sharedHost{supervisor: s, runtime: runtime, journal: "/var/lib/spotci-executor/host-journal", slots: map[string]executor.Handle{}}
+	host := &sharedHost{supervisor: s, runtime: runtime, journal: "/var/lib/spotci-executor/host-journal", slots: map[string]executor.Handle{}, active: map[string]bool{}}
 	if err = host.recover(ctx); err != nil {
 		return err
 	}
@@ -274,6 +276,13 @@ func (s *supervisor) runSharedHost(ctx context.Context) error {
 	defer func() { cancel(); host.workers.Wait() }()
 	ctx = hostCtx
 	for {
+		if err := host.retryInactive(); err != nil {
+			log.Printf("container journal cleanup pending: %v", err)
+			if !pause(ctx, retryDelay) {
+				return ctx.Err()
+			}
+			continue
+		}
 		response, err := host.event(ctx, contract.ContainerEvent{Kind: "poll", KnownSlots: host.inventory()})
 		if err == nil && response.Action == "run" && response.Assignment != nil && response.JIT != "" {
 			identity := localSlot(response.Assignment.Identity)
@@ -290,6 +299,9 @@ func (s *supervisor) runSharedHost(ctx context.Context) error {
 			if err = host.save(handle); err != nil {
 				return err
 			}
+			host.mu.Lock()
+			host.active[identity.Key()] = true
+			host.mu.Unlock()
 			host.workers.Add(1)
 			go host.runSlot(ctx, *response.Assignment, response.JIT)
 			response.JIT = ""
@@ -298,4 +310,21 @@ func (s *supervisor) runSharedHost(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
+}
+
+func (h *sharedHost) retryInactive() error {
+	h.mu.Lock()
+	pending := []executor.Handle{}
+	for key, handle := range h.slots {
+		if !h.active[key] {
+			pending = append(pending, handle)
+		}
+	}
+	h.mu.Unlock()
+	for _, handle := range pending {
+		if err := h.cleanup(handle); err != nil {
+			return err
+		}
+	}
+	return nil
 }
