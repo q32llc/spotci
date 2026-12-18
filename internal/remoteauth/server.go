@@ -343,6 +343,10 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 503, "temporarily_unavailable")
 		return
 	}
+	// A navigation POST from a document with no-referrer serializes its Origin
+	// as null. The consent form needs the real same-origin value, while its
+	// Google callback URL contains sensitive query parameters.
+	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = consentPage.Execute(w, struct {
 		Email, Project, Client, Intent string

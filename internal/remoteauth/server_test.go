@@ -5,13 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/oauth2"
 )
 
 type memoryStore struct {
@@ -161,5 +165,85 @@ func TestOperatorScopePolicy(t *testing.T) {
 	server.config.OperatorEmail = ""
 	if server.allowedScope("operator@example.org", Scope+" "+WriteScope) {
 		t.Fatal("removed operator still granted write scope")
+	}
+}
+
+type googleTokenTransport func(*http.Request) (*http.Response, error)
+
+func (f googleTokenTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestConsentNavigationOriginAndReferrer(t *testing.T) {
+	const origin = "https://ci.example.org"
+	store := &memoryStore{values: memoryTxn{}}
+	server, err := New(Config{Origin: origin, Project: "sample", GoogleClientID: "example", GoogleClientSecret: "client-secret", AllowedEmail: "operator@example.org"}, store, func(http.ResponseWriter, *http.Request, Identity) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	browser := "bound-browser-token"
+	flow := record{
+		Kind: "google", ClientID: "client", ClientName: "test client",
+		Redirect: "http://127.0.0.1:1234/callback", State: "client-state",
+		Scope: Scope, Resource: server.resource(), BrowserHash: hash(browser),
+		GoogleNonce: "expected-nonce", GoogleVerifier: "google-verifier",
+		Expires: time.Now().Add(time.Minute),
+	}
+	if err := store.Update(context.Background(), func(tx transaction) error { return tx.Put("google:state", flow) }); err != nil {
+		t.Fatal(err)
+	}
+	server.verifyGoogle = func(_ context.Context, _ *oauth2.Token, nonce string) (Identity, error) {
+		if nonce != flow.GoogleNonce {
+			t.Fatalf("unexpected login nonce: %s", nonce)
+		}
+		return Identity{Email: "operator@example.org", Subject: "subject"}, nil
+	}
+	client := &http.Client{Transport: googleTokenTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != server.google.Endpoint.TokenURL {
+			t.Fatalf("unexpected Google endpoint: %s", req.URL)
+		}
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"access_token":"sample","token_type":"Bearer"}`))}, nil
+	})}
+	handler := server.Handler()
+	callback := httptest.NewRequest("GET", origin+"/oauth/google/callback?state=state&code=google-code", nil)
+	callback = callback.WithContext(context.WithValue(callback.Context(), oauth2.HTTPClient, client))
+	callback.AddCookie(&http.Cookie{Name: cookieName, Value: browser})
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, callback)
+	if response.Code != 200 || response.Header().Get("Referrer-Policy") != "strict-origin" {
+		t.Fatalf("consent page status=%d referrer policy=%q", response.Code, response.Header().Get("Referrer-Policy"))
+	}
+	match := regexp.MustCompile(`name="intent" value="([^"]+)"`).FindStringSubmatch(response.Body.String())
+	if len(match) != 2 {
+		t.Fatal("consent form did not contain a bound intent")
+	}
+	post := func(requestOrigin, cookie string) *httptest.ResponseRecorder {
+		values := url.Values{"intent": {match[1]}, "decision": {"allow"}}
+		req := httptest.NewRequest("POST", origin+"/oauth/consent", strings.NewReader(values.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Origin", requestOrigin)
+		req.AddCookie(&http.Cookie{Name: cookieName, Value: cookie})
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+	for _, invalidOrigin := range []string{"null", "https://other.example.org", origin + ".evil.example.org"} {
+		if w := post(invalidOrigin, browser); w.Code != 403 {
+			t.Fatalf("invalid origin %q accepted: %d", invalidOrigin, w.Code)
+		}
+	}
+	if w := post(origin, "wrong-cookie"); w.Code != 400 {
+		t.Fatalf("wrong browser accepted: %d", w.Code)
+	}
+	response = post(origin, browser)
+	if response.Code != 302 || response.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("valid consent failed: status=%d referrer=%q", response.Code, response.Header().Get("Referrer-Policy"))
+	}
+	redirect, err := url.Parse(response.Header().Get("Location"))
+	if err != nil || redirect.Query().Get("code") == "" || redirect.Query().Get("state") != flow.State {
+		t.Fatal("consent did not return an authorization code and original state")
+	}
+	if w := post(origin, browser); w.Code != 400 {
+		t.Fatalf("replayed consent accepted: %d", w.Code)
 	}
 }
