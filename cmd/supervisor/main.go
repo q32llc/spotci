@@ -42,6 +42,7 @@ type supervisor struct {
 	launch        func(context.Context, string) error
 	metricsSource func() (metricSnapshot, error)
 	metrics       *contract.WorkerMetrics
+	prepare       func(context.Context) (executionPreparation, error)
 }
 
 func (s *supervisor) metadata(ctx context.Context, path string) (string, error) {
@@ -237,17 +238,32 @@ func (s *supervisor) run(ctx context.Context) error {
 	}
 }
 
+type executionPreparation struct {
+	launch  func(context.Context, string) error
+	metrics func() (metricSnapshot, error)
+	cleanup func()
+}
+
 func (s *supervisor) execute(ctx context.Context, jit string) error {
+	launch, metricsSource := s.launch, s.metricsSource
+	if s.prepare != nil {
+		prepared, err := s.prepare(ctx)
+		if err != nil {
+			return err
+		}
+		defer prepared.cleanup()
+		launch, metricsSource = prepared.launch, prepared.metrics
+	}
 	var first metricSnapshot
 	var measuring bool
-	if s.metricsSource != nil {
+	if metricsSource != nil {
 		var err error
-		first, err = s.metricsSource()
+		first, err = metricsSource()
 		measuring = err == nil
 	}
 	sample := func(complete bool) {
 		if measuring {
-			last, err := s.metricsSource()
+			last, err := metricsSource()
 			if err == nil {
 				s.metrics = observation(first, last, complete)
 			} else if s.metrics != nil {
@@ -258,7 +274,7 @@ func (s *supervisor) execute(ctx context.Context, jit string) error {
 	runnerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- s.launch(runnerCtx, jit) }()
+	go func() { done <- launch(runnerCtx, jit) }()
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -288,24 +304,33 @@ func (s *supervisor) execute(ctx context.Context, jit string) error {
 	}
 }
 
-func launchRunner(ctx context.Context, jit string) error {
+func prepareVMExecution(ctx context.Context) (executionPreparation, error) {
 	account, err := user.Lookup("spotci-runner")
 	if err != nil {
-		return err
+		return executionPreparation{}, err
 	}
 	uid, err := strconv.ParseUint(account.Uid, 10, 32)
 	if err != nil {
-		return err
+		return executionPreparation{}, err
 	}
 	gid, err := strconv.ParseUint(account.Gid, 10, 32)
 	if err != nil {
-		return err
+		return executionPreparation{}, err
 	}
 	dockerEnv, stopDocker, err := rootlessDocker(ctx, account, uint32(uid), uint32(gid))
 	if err != nil {
-		return err
+		return executionPreparation{}, err
 	}
-	defer stopDocker()
+	metricsSource := readCPUMemory
+	if len(dockerEnv) > 0 {
+		metricsSource = func() (metricSnapshot, error) { return readCPUMemoryWithUser(uint32(uid)) }
+	}
+	return executionPreparation{launch: func(ctx context.Context, jit string) error {
+		return launchRunnerWithEnv(ctx, jit, account, uint32(uid), uint32(gid), dockerEnv)
+	}, metrics: metricsSource, cleanup: stopDocker}, nil
+}
+
+func launchRunnerWithEnv(ctx context.Context, jit string, account *user.User, uid, gid uint32, dockerEnv []string) error {
 	cmd := exec.CommandContext(ctx, "/opt/actions-runner/run.sh", "--jitconfig", jit)
 	cmd.Dir = "/opt/actions-runner"
 	cmd.Env = append([]string{"HOME=" + account.HomeDir, "USER=spotci-runner", "LOGNAME=spotci-runner", "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}, dockerEnv...)
@@ -334,7 +359,7 @@ func main() {
 		client:        &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 		metadataBase:  metadataURL,
 		journal:       "/var/lib/spotci-supervisor/claim-attempted",
-		launch:        launchRunner,
+		prepare:       prepareVMExecution,
 		metricsSource: readCPUMemory,
 	}
 	for {

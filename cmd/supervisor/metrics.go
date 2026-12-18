@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -30,11 +31,10 @@ func statValue(data, key string) (uint64, error) {
 
 // Systemd puts the supervisor and every child in a read-only-to-the-job cgroup.
 // Measure the whole service, including runner overhead, conservatively.
-func readCPUMemory() (metricSnapshot, error) {
-	var sample metricSnapshot
+func supervisorCgroup() (string, error) {
 	group, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
-		return sample, err
+		return "", err
 	}
 	var path string
 	for _, line := range strings.Split(string(group), "\n") {
@@ -44,8 +44,22 @@ func readCPUMemory() (metricSnapshot, error) {
 		}
 	}
 	if path == "" {
-		return sample, errors.New("cgroup v2 unavailable")
+		return "", errors.New("cgroup v2 unavailable")
 	}
+	return path, nil
+}
+
+func readCPUMemory() (metricSnapshot, error) {
+	path, err := supervisorCgroup()
+	if err != nil {
+		return metricSnapshot{}, err
+	}
+	return readCgroupMetrics(path)
+}
+
+func readCgroupMetrics(path string) (metricSnapshot, error) {
+	var sample metricSnapshot
+
 	cpu, err := os.ReadFile(filepath.Join(path, "cpu.stat"))
 	if err != nil {
 		return sample, err
@@ -103,4 +117,46 @@ func observation(start, end metricSnapshot, complete bool) *contract.WorkerMetri
 		return nil
 	}
 	return &contract.WorkerMetrics{MeasuredAt: end.at, DurationMillis: duration, CPUTimeMicros: end.cpuMicros - start.cpuMicros, PeakMemoryBytes: end.peakMemory, MemoryLimitBytes: end.memoryLimit, VCPU: end.vcpu, OOMKills: end.oomKills - start.oomKills, Complete: complete}
+}
+
+// Rootless Docker containers delegated to the job user's systemd slice are
+// outside the supervisor service cgroup. Read both independent trees before
+// launching the job and while the user manager still exists after completion.
+func readCPUMemoryWithUser(uid uint32) (metricSnapshot, error) {
+	servicePath, err := supervisorCgroup()
+	if err != nil {
+		return metricSnapshot{}, err
+	}
+	userPath := filepath.Join("/sys/fs/cgroup/user.slice", "user-"+strconv.FormatUint(uint64(uid), 10)+".slice")
+	first, err := readCgroupMetrics(servicePath)
+	if err != nil {
+		return metricSnapshot{}, err
+	}
+	// Avoid double counting if a customer service hierarchy already contains
+	// the user slice (the standard systemd supervisor is a separate subtree).
+	relative, err := filepath.Rel(servicePath, userPath)
+	if err != nil {
+		return metricSnapshot{}, err
+	}
+	if relative == "." || (!strings.HasPrefix(relative, ".."+string(filepath.Separator)) && relative != "..") {
+		return first, nil
+	}
+	second, err := readCgroupMetrics(userPath)
+	if err != nil {
+		return metricSnapshot{}, err
+	}
+	return combineMetrics(first, second)
+}
+func combineMetrics(first, second metricSnapshot) (metricSnapshot, error) {
+	if first.vcpu != second.vcpu || first.cpuMicros > math.MaxUint64-second.cpuMicros || first.peakMemory > math.MaxUint64-second.peakMemory || first.oomKills > math.MaxUint64-second.oomKills {
+		return metricSnapshot{}, errors.New("worker cgroup counters cannot be combined")
+	}
+	first.cpuMicros += second.cpuMicros
+	first.peakMemory += second.peakMemory
+	first.oomKills += second.oomKills
+	// Summing separate peak values is conservative even when their peaks occur
+	// at different times. Physical memory capacity must never be summed.
+	first.memoryLimit = min(first.memoryLimit, second.memoryLimit)
+	first.at = time.Now().UTC()
+	return first, nil
 }
