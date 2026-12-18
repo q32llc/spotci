@@ -27,6 +27,7 @@ Usage:
   spotci jobs list [--repository REPO] [--status STATUS] [--cursor CURSOR]
   spotci jobs explain [JOB_ID] [--json]
   spotci runners list | pools list
+  spotci diagnostics collect | inspect | regenerate
   spotci mcp serve --stdio [--profile NAME] [--url URL] [--account EMAIL]
 
 SPOTCI_URL sets the installation origin. Sign in once with spotci auth login.
@@ -54,6 +55,9 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	}
 	if len(args) >= 2 && args[0] == "auth" && args[1] == "login" {
 		return login(args[2:], os.Stderr)
+	}
+	if args[0] == "diagnostics" {
+		return diagnosticCommand(args[1:], out)
 	}
 	path := ""
 	rest := args[1:]

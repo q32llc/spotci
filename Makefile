@@ -1,6 +1,6 @@
 .PHONY: test build bootstrap demo-job demo-selfhost demo-queue
 
-test:
+test: test-release
 	go test -race ./...
 
 build:
@@ -22,3 +22,13 @@ demo-selfhost:
 
 demo-queue:
 	./scripts/demo-queue.sh
+
+.PHONY: test-release release
+
+test-release:
+	python3 -m unittest discover -s scripts -p 'test_release.py' -v
+	bash -n scripts/bootstrap.sh scripts/teardown.sh
+
+# Provide publisher-owned artifact references and an independently secured signing key.
+release:
+	python3 scripts/release.py pack --output "$(RELEASE_OUTPUT)" --version "$(VERSION)" --revision "$(or $(REVISION),HEAD)" --service-image "$(SERVICE_IMAGE)" --runner-image "$(RUNNER_IMAGE)" --runner-image-id "$(RUNNER_IMAGE_ID)" --signing-key "$(SIGNING_KEY)"
