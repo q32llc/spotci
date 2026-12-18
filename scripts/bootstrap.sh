@@ -8,6 +8,8 @@ GCLOUD=${GCLOUD:-gcloud}
 TF=${TF:-terraform}
 STATE_BUCKET="${PROJECT}-spotci-tfstate"
 export TF_IN_AUTOMATION=1 TF_INPUT=0
+umask 077
+source scripts/runtime-settings.sh
 printf 'Target project: %s\nRegion: %s\n' "$PROJECT" "$REGION"
 "$GCLOUD" projects describe "$PROJECT" --format='table(projectId,name,lifecycleState)'
 if [[ $("$GCLOUD" billing projects describe "$PROJECT" --format='value(billingEnabled)') != True ]]; then
@@ -42,6 +44,10 @@ fi
 if [[ ${FOUNDATION_ONLY:-0} == 1 ]]; then
   "$TF" -chdir=terraform/foundation output -json
   exit 0
+fi
+if [[ ${BUILD_ONLY:-0} != 1 ]]; then
+  setup_tf terraform/runtime runtime
+  load_runtime_settings
 fi
 : "${ZONE:?set ZONE to a zone in REGION}"
 [[ "$ZONE" == "$REGION"-* ]] || { echo 'ZONE must be in REGION' >&2; exit 1; }
@@ -118,13 +124,11 @@ print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1
 PYBUILD
   exit 0
 fi
-setup_tf terraform/runtime runtime
-runtime_args=(-var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
-runtime_args+=(-var="operator_member=${OPERATOR_MEMBER:-}" -var="additional_operator_members=${ADDITIONAL_OPERATOR_MEMBERS:-[]}" -var="additional_viewer_members=${ADDITIONAL_VIEWER_MEMBERS:-[]}" -var="max_capacity=${MAX_CAPACITY:-2}")
+build_runtime_args
 if [[ ${IAP_INITIAL_SETUP:-0} == 1 ]]; then
   # The service stays IAM-private and its application denies requests without IAP.
   apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var='enable_iap=false' -var="enable_remote_mcp=$remote_mcp"
-  "$TF" -chdir=terraform/runtime output -json
+  "$TF" -chdir=terraform/runtime output -json | jq 'del(.installation_settings)'
   echo 'Initial private console created. Enable IAP in Cloud Console and rerun bootstrap with IAP_INITIAL_SETUP unset.' >&2
   exit 1
 fi
@@ -145,8 +149,18 @@ if ! apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$servic
     old_runner=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["runner_image"])' "$prior")
     echo 'Restoring last healthy release.' >&2
     old_mcp=$(jq -r '.remote_mcp // false' "$prior")
-    apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$old_service" -var="runner_image=$old_runner" -var="enable_remote_mcp=$old_mcp"
-    healthy "$old_mcp"
+    (
+      previous_settings=$(jq -c '.installation_settings // {}' "$prior")
+      if [[ "$previous_settings" == '{}' ]]; then previous_settings=$runtime_settings; fi
+      if jq -e '[.zone,.github_org,.github_repository,.github_app_id,.github_installation_id,.github_runner_group_id,.viewer_member] | all(. != null and . != "")' <<< "$previous_settings" >/dev/null; then
+        runtime_settings=$previous_settings
+        jq -e --arg project "$PROJECT" --arg region "$REGION" '.project==$project and .region==$region' <<< "$runtime_settings" >/dev/null
+        restore_runtime_settings
+        build_runtime_args
+      fi
+      apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$old_service" -var="runner_image=$old_runner" -var="enable_remote_mcp=$old_mcp"
+      healthy "$old_mcp"
+    )
   fi
   exit 1
 fi
@@ -154,6 +168,8 @@ python3 - "$revision" "$service_image" "$runner_image" "$remote_mcp" "${runner_i
 import json, sys
 print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:4]),remote_mcp=sys.argv[4]=='true', runner_image_id=sys.argv[5] or None),indent=2))
 PY
-"$GCLOUD" storage cp "$workspace/release.json" "$manifest" --project="$PROJECT"
+"$TF" -chdir=terraform/runtime output -json installation_settings > "$workspace/settings.json"
+jq --slurpfile settings "$workspace/settings.json" '.installation_settings=$settings[0]' "$workspace/release.json" > "$workspace/healthy.json"
+"$GCLOUD" storage cp "$workspace/healthy.json" "$manifest" --project="$PROJECT"
 cat "$workspace/release.json"
-"$TF" -chdir=terraform/runtime output -json
+"$TF" -chdir=terraform/runtime output -json | jq 'del(.installation_settings)'

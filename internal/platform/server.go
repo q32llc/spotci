@@ -25,6 +25,11 @@ type Config struct {
 	Mode, Project, Region, Pool, Org, Repository, AppID, PrivateKeyFile, WebhookSecretFile, ControllerURL, Queue, TaskSA, WorkerSA, APISA, MCPSA string
 	OperatorEmail                                                                                                                                string
 	MaxCapacity                                                                                                                                  int
+	DefaultSize                                                                                                                                  string
+	SizePools                                                                                                                                    map[string]string
+	SizeRates                                                                                                                                    map[string]int64
+	PrewarmBudgetMicros                                                                                                                          int64
+	PrewarmMinutes                                                                                                                               int
 	InstallationID, RunnerGroupID                                                                                                                int64
 }
 
@@ -34,10 +39,41 @@ func ConfigFromEnv() (Config, error) {
 	c.MaxCapacity = 2
 	if raw := os.Getenv("SPOTCI_MAX_CAPACITY"); raw != "" {
 		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 || n > 10 {
-			return c, errors.New("SPOTCI_MAX_CAPACITY must be 1–10")
+		if err != nil || n < 1 || n > 20 {
+			return c, errors.New("SPOTCI_MAX_CAPACITY must be 1–20")
 		}
 		c.MaxCapacity = n
+	}
+	c.DefaultSize = strings.TrimSpace(os.Getenv("SPOTCI_DEFAULT_SIZE"))
+	if raw := os.Getenv("SPOTCI_SIZE_POOLS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &c.SizePools); err != nil {
+			return c, errors.New("invalid SPOTCI_SIZE_POOLS JSON mapping")
+		}
+	}
+	if raw := os.Getenv("SPOTCI_SIZE_RATES"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &c.SizeRates); err != nil {
+			return c, errors.New("invalid SPOTCI_SIZE_RATES JSON mapping")
+		}
+	}
+	if raw := os.Getenv("SPOTCI_PREWARM_BUDGET_MICROS"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			return c, errors.New("invalid SPOTCI_PREWARM_BUDGET_MICROS")
+		}
+		c.PrewarmBudgetMicros = n
+	}
+	if c.PrewarmBudgetMicros > 0 {
+		c.PrewarmMinutes = 5
+	}
+	if raw := os.Getenv("SPOTCI_PREWARM_MINUTES"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 30 {
+			return c, errors.New("invalid SPOTCI_PREWARM_MINUTES")
+		}
+		c.PrewarmMinutes = n
+	}
+	if err := validateSizingConfig(c); err != nil {
+		return c, err
 	}
 	c.InstallationID, _ = strconv.ParseInt(os.Getenv("GITHUB_INSTALLATION_ID"), 10, 64)
 	c.RunnerGroupID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUNNER_GROUP_ID"), 10, 64)
@@ -99,6 +135,13 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, store: store, provider: cloud, dispatcher: cloud, verify: googleIdentity, now: time.Now}
+	if len(cfg.SizePools) > 0 {
+		provider, err := NewAdaptiveGCP(cloud, cfg.SizePools, cfg.DefaultSize, cfg.MaxCapacity)
+		if err != nil {
+			return nil, err
+		}
+		s.provider = provider
+	}
 	if cfg.Mode == "webhook" {
 		s.webhookSecret, err = os.ReadFile(cfg.WebhookSecretFile)
 		if err != nil {
@@ -132,6 +175,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET /v1/doctor", s.readHandler(s.fleetHTTP))
 		mux.HandleFunc("GET "+contract.JobListPath, s.readHandler(s.jobsHTTP))
 		mux.HandleFunc("GET "+contract.JobsPath+"{id}/explain", s.readHandler(s.explainHTTP))
+		mux.HandleFunc("GET "+contract.JobsPath+"{id}/sizing", s.readHandler(s.sizingHTTP))
 		mux.HandleFunc("GET "+contract.RunnersPath, s.readHandler(s.runnersHTTP))
 		mux.HandleFunc("GET "+contract.RunnersPath+"/{id}", s.readHandler(s.runnersHTTP))
 		mux.HandleFunc("GET "+contract.PoolsPath, s.readHandler(s.poolsHTTP))
@@ -226,29 +270,34 @@ func (s *Server) jobHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	job.Outcome = jobOutcome(job)
+	if err := s.currentSizing(r.Context(), &job); err != nil {
+		fail(w, 503, "sizing unavailable")
+		return
+	}
 	writeJSON(w, job)
 }
 
 type githubJob struct {
-	ID          int64     `json:"id"`
-	RunID       int64     `json:"run_id"`
-	Attempt     int       `json:"run_attempt"`
-	HeadBranch  string    `json:"head_branch"`
-	HeadSHA     string    `json:"head_sha"`
-	Name        string    `json:"name"`
-	Status      string    `json:"status"`
-	Conclusion  string    `json:"conclusion"`
-	HTMLURL     string    `json:"html_url"`
-	RunnerID    int64     `json:"runner_id"`
-	RunnerName  string    `json:"runner_name"`
-	Labels      []string  `json:"labels"`
-	CreatedAt   time.Time `json:"created_at"`
-	StartedAt   time.Time `json:"started_at"`
-	CompletedAt time.Time `json:"completed_at"`
+	ID           int64     `json:"id"`
+	RunID        int64     `json:"run_id"`
+	Attempt      int       `json:"run_attempt"`
+	HeadBranch   string    `json:"head_branch"`
+	WorkflowName string    `json:"workflow_name"`
+	HeadSHA      string    `json:"head_sha"`
+	Name         string    `json:"name"`
+	Status       string    `json:"status"`
+	Conclusion   string    `json:"conclusion"`
+	HTMLURL      string    `json:"html_url"`
+	RunnerID     int64     `json:"runner_id"`
+	RunnerName   string    `json:"runner_name"`
+	Labels       []string  `json:"labels"`
+	CreatedAt    time.Time `json:"created_at"`
+	StartedAt    time.Time `json:"started_at"`
+	CompletedAt  time.Time `json:"completed_at"`
 }
 
 func (j githubJob) contract(installation int64, repository string) contract.Job {
-	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Ref: j.HeadBranch, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
+	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Ref: j.HeadBranch, Workflow: j.WorkflowName, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
 	// Preserve GitHub's lifecycle timestamps across the webhook and API paths.
 	// A completed job can supply execution evidence even if its in-progress
 	// delivery was missed. A skipped or unassigned job does not establish a run.
@@ -449,6 +498,15 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			}
 			in.Events = old.Events
 			in.Recovery = old.Recovery
+			in.Sizing = old.Sizing
+			if in.WorkflowID == 0 {
+				in.WorkflowID = old.WorkflowID
+			}
+			in.WorkflowBlobSHA = old.WorkflowBlobSHA
+			in.WorkflowBlobChecked = old.WorkflowBlobChecked
+			if in.Workflow == "" {
+				in.Workflow = old.Workflow
+			}
 			in.InstanceID = old.InstanceID
 			in.Generation = old.Generation
 			if in.Ref == "" {
@@ -490,8 +548,17 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 				}
 			}
 			if wr := matching; wr != nil {
-				if associateWorker(&in, wr) && in.Status == "completed" {
-					wr.Phase = "retire"
+				if associateWorker(&in, wr) {
+					s.attachWorkerSizing(&in, wr, at)
+					if err := s.noteConcurrency(st, j, &in, at); err != nil {
+						return err
+					}
+					if in.Status == "completed" {
+						wr.Phase = "retire"
+						if wr.CompletedSeen.IsZero() {
+							wr.CompletedSeen = at
+						}
+					}
 				}
 			} else {
 				wr, err := j.GetWorker(in.RunnerName)
@@ -499,6 +566,9 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 					return err
 				}
 				if err == nil && associateWorker(&in, &wr) {
+					if err := s.recordSizingObservation(j, &in, &wr, at); err != nil {
+						return err
+					}
 					if err := j.PutWorker(wr); err != nil {
 						return err
 					}

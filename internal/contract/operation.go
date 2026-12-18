@@ -11,6 +11,9 @@ const (
 	ResumePool           = "resume_pool"
 	DrainRunner          = "drain_runner"
 	CancelRun            = "cancel_run"
+	PinSize              = "pin_size"
+	UndoSize             = "undo_size"
+	AutoSize             = "auto_size"
 	OperationPreviewPath = "/v1/operations/preview"
 	OperationCommitPath  = "/v1/operations/commit"
 	OperationsPath       = "/v1/operations/"
@@ -20,7 +23,7 @@ const (
 	WriteScope           = "spotci.write"
 )
 
-var OperationKinds = []string{ScalePool, PausePool, ResumePool, DrainRunner, CancelRun}
+var OperationKinds = []string{ScalePool, PausePool, ResumePool, DrainRunner, CancelRun, PinSize, UndoSize, AutoSize}
 
 type OperationPreview struct {
 	Kind            string `json:"kind"`
@@ -28,6 +31,7 @@ type OperationPreview struct {
 	Limit           int    `json:"limit,omitempty"`
 	DurationSeconds int    `json:"duration_seconds,omitempty"`
 	Generation      int64  `json:"generation,omitempty"`
+	Size            string `json:"size,omitempty"`
 }
 
 type OperationCommit struct {
@@ -38,18 +42,19 @@ type OperationCommit struct {
 
 type Operation struct {
 	OperationPreview
-	ID             string     `json:"id"`
-	Actor          string     `json:"actor"`
-	Project        string     `json:"project"`
-	InstallationID int64      `json:"installation_id"`
-	Status         string     `json:"status"`
-	CreatedAt      time.Time  `json:"created_at"`
-	ExpiresAt      time.Time  `json:"expires_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
-	ScaleExpiresAt *time.Time `json:"scale_expires_at,omitempty"`
-	AffectedJobs   []int64    `json:"affected_jobs"`
-	Message        string     `json:"message"`
-	Version        int64      `json:"version"`
+	ID             string          `json:"id"`
+	Actor          string          `json:"actor"`
+	Project        string          `json:"project"`
+	InstallationID int64           `json:"installation_id"`
+	Status         string          `json:"status"`
+	CreatedAt      time.Time       `json:"created_at"`
+	ExpiresAt      time.Time       `json:"expires_at"`
+	UpdatedAt      time.Time       `json:"updated_at"`
+	ScaleExpiresAt *time.Time      `json:"scale_expires_at,omitempty"`
+	AffectedJobs   []int64         `json:"affected_jobs"`
+	Message        string          `json:"message"`
+	Version        int64           `json:"version"`
+	SizingDecision *SizingDecision `json:"sizing_decision,omitempty"`
 }
 
 type OperationAudit struct {

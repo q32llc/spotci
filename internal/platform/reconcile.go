@@ -12,18 +12,21 @@ import (
 )
 
 type poolView struct {
-	Workers           map[string]*worker
-	Requests          map[int64]time.Time
-	Policy            poolPolicy
-	PendingOperations map[string]bool
-	Recoveries        map[int64]recoveryCandidate
-	ObservedAt        time.Time
-	Active            []contract.Job
+	Workers            map[string]*worker
+	Requests           map[int64]time.Time
+	RequestSizes       map[int64]string
+	WarmPending        map[string]warmAllocation
+	WarmReservedMicros int64
+	Policy             poolPolicy
+	PendingOperations  map[string]bool
+	Recoveries         map[int64]recoveryCandidate
+	ObservedAt         time.Time
+	Active             []contract.Job
 }
 
 func viewState(st state) poolView {
 	st.normalize()
-	return poolView{Workers: st.Workers, Requests: st.Requests, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
+	return poolView{Workers: st.Workers, Requests: st.Requests, RequestSizes: st.RequestSizes, WarmPending: st.WarmPending, WarmReservedMicros: st.WarmBudget.ReservedMicros, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
 }
 func (s *Server) snapshot(ctx context.Context) (poolView, error) {
 	v, err := s.store.ReadPool(ctx)
@@ -158,6 +161,9 @@ func (s *Server) reconcile(ctx context.Context) error {
 		}
 		changed = true
 	}
+	if err := s.enrichWorkloadIdentities(ctx, v); err != nil {
+		return err
+	}
 	for _, known := range v.Active {
 		job, err := s.github.Job(ctx, known.ID)
 		if err != nil {
@@ -189,11 +195,17 @@ func (s *Server) reconcile(ctx context.Context) error {
 		if m.ID == "" {
 			continue
 		}
+		if wr.Phase == "warm" {
+			continue
+		}
 		retire := wr.Phase == "retire" || wr.Phase == "claiming" && now.Sub(wr.Seen) > 2*time.Minute || now.Sub(wr.Seen) > 5*time.Minute || len(v.Active) == 0
 		if wr.Phase == "boot" && (wr.DrainOperation != "" || v.Policy.Paused || !v.hasDemand(wr.Candidate)) {
 			retire = true
 		}
 		if retire {
+			if s.waitForFinalMetrics(wr, now) {
+				continue
+			}
 			if err := s.markRetire(ctx, wr, now); err != nil {
 				return err
 			}
@@ -204,6 +216,9 @@ func (s *Server) reconcile(ctx context.Context) error {
 				return nil // Reobserve target before changing another instance.
 			}
 		}
+	}
+	if s.cfg.sizingEnabled() {
+		return s.reconcileSizedCapacity(ctx, v, ob, now)
 	}
 	queued := v.pendingJobs()
 	// Running/registered workers already occupy slots. Keep assigned workers
@@ -353,6 +368,19 @@ func (s *Server) finishWorker(ctx context.Context, wr *worker, now time.Time, de
 		if err := recordWorkerEvent(w, j, "retired", now, "controller", detail); err != nil {
 			return err
 		}
+		w.RetiredAt = now
+		if w.Assigned != 0 {
+			job, err := j.Get(w.Assigned)
+			if err != nil {
+				return err
+			}
+			if err := s.recordSizingObservation(j, &job, w, now); err != nil {
+				return err
+			}
+			if err := j.Put(job); err != nil {
+				return err
+			}
+		}
 		if err := j.PutWorker(*w); err != nil {
 			return err
 		}
@@ -370,6 +398,7 @@ func (s *Server) finishWorker(ctx context.Context, wr *worker, now time.Time, de
 		}
 		delete(st.Workers, w.InstanceID)
 		delete(st.Requests, w.Candidate)
+		delete(st.RequestSizes, w.Candidate)
 		return nil
 	})
 }
@@ -410,6 +439,26 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		return out, err
 	}
 	wr := v.Workers[e.InstanceID]
+	if e.Kind == "claim" && wr != nil && wr.Phase == "warm" {
+		if wr.Generation != e.Generation || wr.Name != e.InstanceName {
+			out.Action = "retire"
+			return out, nil
+		}
+		action, err := s.warmClaim(ctx, wr, now)
+		if err != nil {
+			return out, err
+		}
+		if action != "promoted" {
+			out.Action = action
+			return out, nil
+		}
+		v, err = s.snapshot(ctx)
+		if err != nil {
+			return out, err
+		}
+		wr = v.Workers[e.InstanceID]
+	}
+	var actualShape, actualPool string
 	if e.Kind == "boot" || e.Kind == "claim" {
 		ob, err := s.provider.Observe(ctx)
 		if err != nil {
@@ -423,23 +472,51 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 			out.Action = "retire"
 			return out, nil
 		}
+		actualShape, actualPool = m.MachineType, m.PoolName
+		if s.cfg.sizingEnabled() && (actualShape == "" || s.cfg.SizePools[actualShape] != actualPool || wr != nil && wr.Size != "" && wr.Size != actualShape) {
+			out.Action = "retire"
+			return out, nil
+		}
+
 	}
 	if e.Kind == "boot" {
 		if wr != nil {
-			if wr.Phase != "boot" {
+			if wr.Phase != "boot" && wr.Phase != "warm" {
 				out.Action = "retire"
 				return out, s.markRetire(ctx, wr, now)
 			}
 			return out, nil
 		}
 		candidate := v.queued()
-		if candidate == 0 || v.Policy.Paused || len(v.Workers) >= v.Policy.limit(now, s.hardLimit()) {
+		warmID := ""
+		if s.cfg.sizingEnabled() {
+			candidate = v.candidateForSize(actualShape)
+			if candidate == 0 {
+				warmID = v.warmForSize(actualShape, now)
+			}
+		}
+		if candidate == 0 && warmID == "" || v.Policy.Paused || len(v.Workers) >= v.Policy.limit(now, s.hardLimit()) {
 			out.Action = "retire"
 			return out, nil
 		}
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
 			if st.Policy.Paused {
 				return errNoDemand
+			}
+			if warmID != "" {
+				warm, ok := st.WarmPending[warmID]
+				if !ok || warm.Remaining < 1 || !now.Before(warm.Reservation.ExpiresAt) || !s.prewarmEnabled() {
+					return errNoDemand
+				}
+				w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Phase: "warm", Seen: now, Size: actualShape, PoolName: actualPool, RequestedAt: warm.Reservation.StartsAt, WarmReservation: warmID, WarmWorkloadKey: warm.Reservation.WorkloadKey, WarmExpiresAt: warm.Reservation.ExpiresAt}
+				st.Workers[e.InstanceID] = w
+				warm.Remaining--
+				if warm.Remaining == 0 {
+					delete(st.WarmPending, warmID)
+				} else {
+					st.WarmPending[warmID] = warm
+				}
+				return recordWorkerEvent(w, j, "prewarm_booted", now, "worker", "Warm VM supervisor started")
 			}
 			job, err := j.Get(candidate)
 			if err != nil {
@@ -448,9 +525,10 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 			if job.Status != "queued" || job.CancelRequested {
 				return errNoDemand
 			}
-			w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Candidate: candidate, Phase: "boot", Seen: now}
+			w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Candidate: candidate, Phase: "boot", Seen: now, Size: actualShape, PoolName: actualPool, RequestedAt: st.Requests[candidate]}
 			st.Workers[e.InstanceID] = w
 			delete(st.Requests, candidate)
+			delete(st.RequestSizes, candidate)
 			return recordWorkerEvent(w, j, "booting", now, "worker", "VM supervisor started")
 		})
 		if errors.Is(err, errNoDemand) {
@@ -501,11 +579,16 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		out.RunnerName = registration.Name
 		return out, nil
 	case "heartbeat":
-		if wr.Phase == "retire" || wr.Phase == "lost" {
+		if wr.Phase == "retire" && !s.waitForFinalMetrics(wr, now) || wr.Phase == "lost" {
 			out.Action = "retire"
 			return out, nil
 		}
-		return out, s.store.Update(ctx, func(st *state, _ jobs) error { st.Workers[e.InstanceID].Seen = now; return nil })
+		return out, s.store.Update(ctx, func(st *state, j jobs) error {
+			w := st.Workers[e.InstanceID]
+			w.Seen = now
+			s.acceptMetrics(w, e, now)
+			return s.updateAssignedSizing(j, w, now)
+		})
 	case "exit", "interrupted":
 		out.Action = "retire"
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
@@ -513,6 +596,11 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 			priorPhase := w.Phase
 			w.Phase = "retire"
 			w.Seen = now
+			w.ExitSeen = true
+			s.acceptMetrics(w, e, now)
+			if err := s.updateAssignedSizing(j, w, now); err != nil {
+				return err
+			}
 			if e.Kind == "interrupted" {
 				if err := recordWorkerEvent(w, j, "worker_interrupted", now, "worker", "Supervisor interrupted by shutdown signal"); err != nil {
 					return err

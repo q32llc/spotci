@@ -42,6 +42,9 @@ type page struct {
 	OperationKind, OperationTarget, Generation string
 	Operation, Audit, Pool, Runner             map[string]any
 	PoolList, RunnerList                       map[string]any
+	Sizing                                     map[string]any
+	ConfiguredSizes                            []any
+	SelectedSize                               string
 }
 
 type Reader func(context.Context, string, url.Values) (map[string]any, error)
@@ -67,10 +70,14 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 		"operationKinds": func() []string {
 			return contract.OperationKinds
 		},
-		"status":  status,
-		"state":   state,
-		"label":   label,
-		"elapsed": elapsed,
+		"sizingNumber": sizingNumber,
+		"sizingCost":   sizingCost,
+		"sizingRate":   sizingRate,
+		"sizingCPU":    sizingCPU,
+		"status":       status,
+		"state":        state,
+		"label":        label,
+		"elapsed":      elapsed,
 		"stale": func(raw any) bool {
 			t, err := time.Parse(time.RFC3339Nano, fmt.Sprint(raw))
 			return err != nil || time.Since(t) > 30*time.Second
@@ -151,8 +158,15 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 		p := page{Account: account, Project: project, Error: message, Role: access.role(account)}
 		if code == http.StatusOK {
 			p.Job = &job
+			p.Sizing = sizingMap(job.Sizing)
 			if read != nil {
 				p.Explanation, _ = read(r.Context(), "/v1/jobs/"+strconv.FormatInt(job.ID, 10)+"/explain", nil)
+				if summary, ok := p.Explanation["job"].(map[string]any); ok {
+					p.Sizing, _ = summary["sizing"].(map[string]any)
+				}
+				if p.Sizing == nil {
+					p.Sizing = sizingMap(job.Sizing)
+				}
 			}
 		}
 		render(w, p, code)
@@ -173,7 +187,7 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"account": account, "project": project, "installation_id": fleet["installation_id"], "role": access.role(account), "scopes": access.scopes(account), "server_version": "0.3.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
+			return map[string]any{"account": account, "project": project, "installation_id": fleet["installation_id"], "role": access.role(account), "scopes": access.scopes(account), "server_version": "0.4.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
 		}
 		mux.HandleFunc("GET /connect", func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)
@@ -207,7 +221,7 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 			}
 			render(w, p, 200)
 		})
-		for _, pattern := range []string{"/v1/fleet", "/v1/jobs", "/v1/jobs/{id}/explain", "/v1/runners", "/v1/runners/{id}", "/v1/pools", "/v1/pools/{id}", "/v1/whoami", "/v1/doctor"} {
+		for _, pattern := range []string{"/v1/fleet", "/v1/jobs", "/v1/jobs/{id}/explain", "/v1/jobs/{id}/sizing", "/v1/runners", "/v1/runners/{id}", "/v1/pools", "/v1/pools/{id}", "/v1/whoami", "/v1/doctor"} {
 			mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, r *http.Request) {
 				account, err := auth(r)
 				if err != nil {

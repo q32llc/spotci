@@ -26,8 +26,8 @@ demo-queue:
 .PHONY: test-release release
 
 test-release:
-	python3 -m unittest discover -s scripts -p 'test_release.py' -v
-	bash -n scripts/bootstrap.sh scripts/teardown.sh
+	python3 -m unittest discover -s scripts -p 'test_release*.py' -v
+	bash -n scripts/bootstrap.sh scripts/teardown.sh scripts/runtime-settings.sh
 
 # Provide publisher-owned artifact references and an independently secured signing key.
 release:
@@ -43,3 +43,7 @@ demo-recovery:
 .PHONY: stage-release
 stage-release:
 	./scripts/stage-release.sh
+
+.PHONY: demo-sizing
+demo-sizing:
+	./scripts/demo-sizing.sh

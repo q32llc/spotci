@@ -1,0 +1,76 @@
+name: SpotCI sizing demo
+run-name: sizing-${{ inputs.correlation }}
+on:
+  workflow_dispatch:
+    inputs:
+      correlation:
+        description: Unique dispatch identifier
+        required: true
+        type: string
+      batch:
+        description: Workload identity shared by identical jobs in this isolated demo
+        required: true
+        type: string
+      scenario:
+        description: Repeatable workload
+        required: true
+        type: choice
+        options:
+          - small
+          - memory
+          - burst
+permissions:
+  contents: read
+jobs:
+  small:
+    if: inputs.scenario == 'small'
+    name: sizing-small-${{ inputs.batch }}
+    runs-on: [self-hosted, spotci]
+    timeout-minutes: 5
+    steps:
+      - name: Stable small workload
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import time
+          memory = bytearray(128 * 1024 * 1024)
+          for i in range(0, len(memory), 4096):
+              memory[i] = 1
+          time.sleep(20)
+          PY
+  memory:
+    if: inputs.scenario == 'memory'
+    name: sizing-memory-${{ inputs.batch }}
+    runs-on: [self-hosted, spotci]
+    timeout-minutes: 5
+    steps:
+      - name: Memory-heavy workload
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import time
+          memory = bytearray(1152 * 1024 * 1024)
+          for i in range(0, len(memory), 4096):
+              memory[i] = 1
+          time.sleep(20)
+          PY
+  burst:
+    if: inputs.scenario == 'burst'
+    name: sizing-burst-${{ inputs.batch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3]
+    runs-on: [self-hosted, spotci]
+    timeout-minutes: 8
+    steps:
+      - name: Identical small burst workload
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import time
+          memory = bytearray(128 * 1024 * 1024)
+          for i in range(0, len(memory), 4096):
+              memory[i] = 1
+          time.sleep(40)
+          PY

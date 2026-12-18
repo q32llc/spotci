@@ -50,3 +50,21 @@ spotci audit list --profile dev
 ```
 
 Keep the same retry key after an uncertain response. An agent can use the equivalent `scale_pool` preview and `commit_operation` tools. Other preview tools are `pause_pool`, `resume_pool`, `drain_runner` (specify the worker generation), and `cancel_run` (specify the entire workflow run ID). Review and explicitly confirm each proposed action.
+
+## Inspect automatic worker sizing
+
+Open a job's **Worker sizing** section to see its requested and actual worker, the reason and evidence for the decision, measured CPU and memory, estimated cost, and the next decision for comparable jobs.
+
+```sh
+spotci jobs sizing JOB_ID --profile dev
+```
+
+For machine-readable details, add `--json` or use the MCP `get_sizing` tool. Use `spotci pools get POOL_ID` to inspect the configured worker sizes. If an authorized operator needs to pin a size, undo the last sizing change, or restore automatic sizing, preview the change for an observed job's workload:
+
+```sh
+spotci operations preview pin_size JOB_ID --size SIZE_ID --profile dev
+spotci operations preview undo_size JOB_ID --profile dev
+spotci operations preview auto_size JOB_ID --profile dev
+```
+
+Review the returned decision and affected scope before confirming the selected intent. Existing running jobs continue using their current workers. Future allocations follow the confirmed workload policy.

@@ -27,9 +27,10 @@ Usage:
   spotci whoami | doctor | fleet [--profile NAME] [--json]
   spotci jobs list [--repository REPO] [--status STATUS] [--cursor CURSOR]
   spotci jobs explain [JOB_ID] [--json]
+  spotci jobs sizing JOB_ID [--json]
   spotci runners list | pools list
   spotci diagnostics collect | inspect | regenerate
-  spotci operations preview KIND TARGET [--limit N --duration-seconds N] [--generation N]
+  spotci operations preview KIND TARGET [--limit N --duration-seconds N] [--generation N] [--size SIZE_ID]
   spotci operations commit INTENT --idempotency-key KEY --confirm
   spotci operations get ID | audit list
   spotci mcp serve --stdio [--profile NAME] [--url URL] [--account EMAIL]
@@ -66,7 +67,7 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	path := ""
 	rest := args[1:]
 	var id int64
-	var explain, mcp bool
+	var explain, showSizing, mcp bool
 	var writeBody map[string]any
 	var kind, target string
 	switch args[0] {
@@ -114,9 +115,10 @@ func run(args []string, out io.Writer, in io.Reader) error {
 			if args[0] == "mcp" {
 				return errors.New(usage)
 			}
-		case "get", "explain":
+		case "get", "explain", "sizing":
+			showSizing = action == "sizing" && args[0] == "jobs"
 			explain = action == "explain" && args[0] == "jobs"
-			if action == "explain" && !explain || args[0] == "mcp" {
+			if action == "explain" && !explain || action == "sizing" && !showSizing || args[0] == "mcp" {
 				return errors.New(usage)
 			}
 			if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
@@ -134,6 +136,8 @@ func run(args []string, out io.Writer, in io.Reader) error {
 			}
 			if explain && id > 0 {
 				path += "/explain"
+			} else if showSizing {
+				path += "/sizing"
 			}
 		case "serve":
 			if args[0] != "mcp" {
@@ -160,6 +164,7 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	}
 	duration := flags.Int("duration-seconds", 0, "temporary limit duration")
 	generation := flags.Int64("generation", 0, "worker generation")
+	size := flags.String("size", "", "configured worker size ID")
 	key := flags.String("idempotency-key", "", "unique operation retry key")
 	confirm := flags.Bool("confirm", false, "confirm a reviewed operation")
 	flags.BoolVar(&cfg.json, "json", false, "JSON output")
@@ -206,6 +211,17 @@ func run(args []string, out io.Writer, in io.Reader) error {
 					return errors.New("drain_runner requires --generation")
 				}
 				writeBody["generation"] = *generation
+			case contract.PinSize, contract.UndoSize, contract.AutoSize:
+				jobID, err := strconv.ParseInt(target, 10, 64)
+				if err != nil || jobID < 1 {
+					return errors.New("sizing operation target must be a positive job ID")
+				}
+				if kind == contract.PinSize {
+					if *size == "" {
+						return errors.New("pin_size requires --size")
+					}
+					writeBody["size"] = *size
+				}
 			case contract.PausePool, contract.ResumePool, contract.CancelRun:
 			default:
 				return errors.New("unknown operation kind")
@@ -229,7 +245,7 @@ func run(args []string, out io.Writer, in io.Reader) error {
 		}
 		return encoder.Encode(value)
 	}
-	if id == 0 || explain {
+	if id == 0 || explain || showSizing {
 		if explain && id == 0 {
 			fleet, err := api.Read(ctx, "/v1/fleet", nil)
 			if err != nil {
@@ -248,6 +264,9 @@ func run(args []string, out io.Writer, in io.Reader) error {
 		}
 		if cfg.account != "" && path == "/v1/whoami" && !strings.EqualFold(fmt.Sprint(value["account"]), cfg.account) {
 			return fmt.Errorf("selected account %s differs from authenticated account %s", cfg.account, value["account"])
+		}
+		if showSizing && !cfg.json {
+			return printSizing(out, value)
 		}
 		encoder := json.NewEncoder(out)
 		if !cfg.json {

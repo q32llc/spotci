@@ -67,8 +67,8 @@ class ReleaseTests(unittest.TestCase):
         repo.mkdir()
         release.run('git', '-C', str(repo), 'init', '-q')
         for name in ('LICENSE', 'spotci.png', 'SPEC.md', 'AGENTS.md', 'README.md', 'docs/job-lookup.md',
-                     'docs/release-install.md', 'scripts/bootstrap.sh', 'scripts/register-github-app.py',
-                     'scripts/setup-recovery.sh', 'scripts/teardown.sh', 'terraform/foundation/main.tf',
+                     'docs/release-install.md', 'docs/agent/README.md', 'docs/agent/SKILL.md', 'docs/agent/manifest.json', 'scripts/bootstrap.sh', 'scripts/register-github-app.py',
+                     'scripts/setup-recovery.sh', 'scripts/teardown.sh', 'scripts/runtime-settings.sh', 'terraform/foundation/main.tf',
                      'terraform/runtime/main.tf', 'terraform/recovery/main.tf', 'docs/selfhost-demo.md', 'artifacts/result.json'):
             path = repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,7 +90,7 @@ class ReleaseTests(unittest.TestCase):
         release.verify(self.bundle, self.pub, release.fingerprint(self.pub))
         with tarfile.open(self.bundle / release.ARCHIVE) as archive:
             names = archive.getnames()
-            self.assertTrue({'README.md', 'bin/spotci-linux-amd64', 'terraform/runtime/main.tf'}.issubset(names))
+            self.assertTrue({'README.md', 'bin/spotci-linux-amd64', 'terraform/runtime/main.tf', 'docs/agent/manifest.json', 'scripts/runtime-settings.sh'}.issubset(names))
             self.assertTrue({'SPEC.md', 'AGENTS.md', 'docs/selfhost-demo.md', 'artifacts/result.json'}.isdisjoint(names))
             self.assertEqual(archive.extractfile('README.md').read(), b'docs/release-install.md')
 

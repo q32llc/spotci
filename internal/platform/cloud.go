@@ -15,14 +15,17 @@ import (
 )
 
 type Instance struct {
-	ID     string
-	Name   string
-	URL    string
-	Action string
+	ID          string
+	Name        string
+	URL         string
+	Action      string
+	PoolName    string
+	MachineType string
 }
 type Observation struct {
-	Target    int
-	Instances []Instance
+	Target       int
+	Instances    []Instance
+	TargetBySize map[string]int
 }
 type Provider interface {
 	Observe(context.Context) (Observation, error)

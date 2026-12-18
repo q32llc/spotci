@@ -84,7 +84,7 @@ def main():
                 else:
                     manifest.update({
                         "hook_attributes": {"url": args.webhook_url, "active": True},
-                        "default_permissions": {"actions": "write", "organization_self_hosted_runners": "write"},
+                        "default_permissions": {"actions": "write", "organization_self_hosted_runners": "write", "contents": "read"},
                         "default_events": ["workflow_job"],
                     })
                 action = f"https://github.com/organizations/{quote(args.org, safe='')}/settings/apps/new?{urlencode({'state': state})}"

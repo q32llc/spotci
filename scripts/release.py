@@ -69,12 +69,17 @@ def package(args):
             for tf in (source / 'terraform' / name).glob('*.tf'):
                 shutil.copy2(tf, target / tf.name)
         (payload / 'scripts').mkdir()
-        for name in ('bootstrap.sh', 'register-github-app.py', 'setup-recovery.sh', 'teardown.sh'):
-            shutil.copy2(source / 'scripts' / name, payload / 'scripts' / name)
+        for name in ('bootstrap.sh', 'register-github-app.py', 'setup-recovery.sh', 'teardown.sh', 'runtime-settings.sh'):
+            script = source / 'scripts' / name
+            if name == 'runtime-settings.sh' and not script.is_file():
+                continue  # Older verified releases did not require this helper.
+            shutil.copy2(script, payload / 'scripts' / name)
         shutil.copy2(source / 'docs' / 'release-install.md', payload / 'README.md')
         (payload / 'docs').mkdir()
-        for name in ('job-lookup.md', 'release-install.md'):
-            shutil.copy2(source / 'docs' / name, payload / 'docs' / name)
+        for name in ('job-lookup.md', 'release-install.md', 'agent/README.md', 'agent/SKILL.md', 'agent/manifest.json'):
+            target = payload / 'docs' / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / 'docs' / name, target)
         lookup = payload / 'docs' / 'job-lookup.md'
         lookup.write_text(lookup.read_text().replace('Build the local CLI from this checkout.', 'Copy the executable matching your operating system and architecture from the release bin directory to bin/spotci.').replace('go build -o bin/spotci ./cmd/spotci\n', ''))
         (payload / 'bin').mkdir()

@@ -19,33 +19,52 @@ type Event struct {
 }
 
 type Job struct {
-	ID              int64      `json:"id"`
-	InstallationID  int64      `json:"installation_id"`
-	Repository      string     `json:"repository"`
-	RunID           int64      `json:"run_id"`
-	Attempt         int        `json:"attempt"`
-	SHA             string     `json:"sha"`
-	Name            string     `json:"name"`
-	Ref             string     `json:"ref,omitempty"`
-	ObservedAt      *time.Time `json:"observed_at,omitempty"`
-	Status          string     `json:"status"`
-	Conclusion      string     `json:"conclusion,omitempty"`
-	CancelRequested bool       `json:"cancel_requested,omitempty"`
-	Outcome         string     `json:"outcome,omitempty"`
-	Recovery        *Recovery  `json:"recovery,omitempty"`
-	GitHubURL       string     `json:"github_url"`
-	RunnerID        int64      `json:"runner_id,omitempty"`
-	RunnerName      string     `json:"runner_name,omitempty"`
-	InstanceID      string     `json:"instance_id,omitempty"`
-	Generation      int64      `json:"generation,omitempty"`
-	Events          []Event    `json:"events"`
+	ID                  int64      `json:"id"`
+	InstallationID      int64      `json:"installation_id"`
+	Repository          string     `json:"repository"`
+	RunID               int64      `json:"run_id"`
+	Attempt             int        `json:"attempt"`
+	SHA                 string     `json:"sha"`
+	Name                string     `json:"name"`
+	Ref                 string     `json:"ref,omitempty"`
+	ObservedAt          *time.Time `json:"observed_at,omitempty"`
+	Status              string     `json:"status"`
+	Conclusion          string     `json:"conclusion,omitempty"`
+	CancelRequested     bool       `json:"cancel_requested,omitempty"`
+	Outcome             string     `json:"outcome,omitempty"`
+	Recovery            *Recovery  `json:"recovery,omitempty"`
+	Sizing              *JobSizing `json:"sizing,omitempty"`
+	WorkflowID          int64      `json:"workflow_id,omitempty"`
+	WorkflowBlobSHA     string     `json:"workflow_blob_sha,omitempty"`
+	WorkflowBlobChecked bool       `json:"workflow_blob_checked,omitempty"`
+	Workflow            string     `json:"workflow,omitempty"`
+	GitHubURL           string     `json:"github_url"`
+	RunnerID            int64      `json:"runner_id,omitempty"`
+	RunnerName          string     `json:"runner_name,omitempty"`
+	InstanceID          string     `json:"instance_id,omitempty"`
+	Generation          int64      `json:"generation,omitempty"`
+	Events              []Event    `json:"events"`
 }
 
 type WorkerEvent struct {
-	InstanceID   string `json:"instance_id"`
-	InstanceName string `json:"instance_name"`
-	Generation   int64  `json:"generation"`
-	Kind         string `json:"kind"` // boot, claim, heartbeat, exit, interrupted
+	InstanceID   string         `json:"instance_id"`
+	InstanceName string         `json:"instance_name"`
+	Generation   int64          `json:"generation"`
+	Kind         string         `json:"kind"` // boot, claim, heartbeat, exit, interrupted
+	Metrics      *WorkerMetrics `json:"metrics,omitempty"`
+}
+
+// WorkerMetrics is a bounded cgroup observation for the disposable worker's
+// runner process group. Partial samples are evidence, never sizing decisions.
+type WorkerMetrics struct {
+	MeasuredAt       time.Time `json:"measured_at"`
+	DurationMillis   int64     `json:"duration_millis"`
+	CPUTimeMicros    uint64    `json:"cpu_time_micros"`
+	PeakMemoryBytes  uint64    `json:"peak_memory_bytes"`
+	MemoryLimitBytes uint64    `json:"memory_limit_bytes"`
+	VCPU             int       `json:"vcpu"`
+	OOMKills         uint64    `json:"oom_kills"`
+	Complete         bool      `json:"complete"`
 }
 
 type WorkerResponse struct {

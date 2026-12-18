@@ -99,8 +99,14 @@ func safeTimeline(events []contract.Event, scope Scope) []contract.Event {
 		if event.At.Before(scope.Since) || event.At.After(scope.Until) {
 			continue
 		}
-		kind := known(event.Kind, "queued", "capacity_requested", "booting", "registration_requested", "registered", "running", "finished", "worker_exit", "retirement_requested", "retired", "loss_unknown", "retry_scheduled", "interrupted", "recovered", "canceled", "recovery_requested", "recovery_failed", "infrastructure_lost")
+		kind := known(event.Kind, "queued", "capacity_requested", "booting", "registration_requested", "registered", "running", "finished", "worker_exit", "retirement_requested", "retired", "loss_unknown", "retry_scheduled", "interrupted", "recovered", "canceled", "recovery_requested", "recovery_failed", "infrastructure_lost", "worker_missing", "worker_lost", "worker_interrupted", "recovery_waiting", "recovery_observed", "recovery_suppressed", "recovery_uncertain", "recovery_expired", "cancellation_requested", "sizing_selected", "sizing_assignment_changed", "sizing_decision", "prewarm_promoted", "prewarm_booted")
 		source := known(event.Source, "github", "controller", "worker", "scheduler", "operator")
+		switch event.Source {
+		case "github webhook", "github API", "github webhook reported time", "github API reported time":
+			source = "github"
+		case "provider":
+			source = "controller"
+		}
 		// Text fields can contain arbitrary job inputs and credentials. Preserve
 		// only known lifecycle semantics and times; never export raw detail.
 		result = append(result, contract.Event{Kind: kind, At: event.At.UTC(), Source: source})

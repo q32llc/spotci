@@ -11,6 +11,7 @@ import (
 
 	"cloud.google.com/go/datastore"
 	"github.com/q32llc/spotci/internal/contract"
+	"github.com/q32llc/spotci/internal/sizing"
 )
 
 var ErrNotFound = errors.New("job not found")
@@ -30,6 +31,16 @@ type worker struct {
 	AbsentWhileRunning bool
 	Seen               time.Time
 	Events             []contract.Event
+	Size               string
+	PoolName           string
+	RequestedAt        time.Time
+	CompletedSeen      time.Time
+	RetiredAt          time.Time
+	Metrics            *contract.WorkerMetrics
+	ExitSeen           bool
+	WarmReservation    string
+	WarmWorkloadKey    string
+	WarmExpiresAt      time.Time
 }
 
 type poolPolicy struct {
@@ -56,6 +67,9 @@ type state struct {
 	Active            map[int64]bool
 	Workers           map[string]*worker
 	Requests          map[int64]time.Time
+	RequestSizes      map[int64]string
+	WarmBudget        sizing.Budget
+	WarmPending       map[string]warmAllocation
 	Policy            poolPolicy
 	PendingOperations map[string]bool
 	Recoveries        map[int64]recoveryCandidate
@@ -74,6 +88,7 @@ type jobs interface {
 	PutWorker(worker) error
 	GetMeta(kind, key string, dst any) error
 	PutMeta(kind, key string, src any) error
+	DeleteMeta(kind, key string) error
 }
 
 type Store interface {
@@ -85,6 +100,7 @@ type Store interface {
 	ListWorkers(context.Context, int, string) ([]worker, error)
 	GetMeta(context.Context, string, string, any) error
 	ListAudit(context.Context, auditFilter, int, string) ([]contract.OperationAudit, error)
+	WarmCandidates(context.Context, time.Time, time.Time, int) ([]string, error)
 }
 
 type record struct {
@@ -201,6 +217,12 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 		}
 		for id, data := range j.metadata {
 			kind, key := splitMeta(id)
+			if data == nil {
+				if err := tx.Delete(s.metaKey(kind, key)); err != nil {
+					return err
+				}
+				continue
+			}
 			if _, err := tx.Put(s.metaKey(kind, key), &record{Data: data}); err != nil {
 				return err
 			}
@@ -334,6 +356,12 @@ func (st *state) normalize() {
 	}
 	if st.Requests == nil {
 		st.Requests = map[int64]time.Time{}
+	}
+	if st.RequestSizes == nil {
+		st.RequestSizes = map[int64]string{}
+	}
+	if st.WarmPending == nil {
+		st.WarmPending = map[string]warmAllocation{}
 	}
 	if st.Active == nil {
 		st.Active = map[int64]bool{}
