@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/q32llc/spotci/internal/contract"
 	"io"
 	"net/url"
 	"os"
@@ -26,13 +27,17 @@ Usage:
   spotci whoami | doctor | fleet [--profile NAME] [--json]
   spotci jobs list [--repository REPO] [--status STATUS] [--cursor CURSOR]
   spotci jobs explain [JOB_ID] [--json]
+  spotci jobs sizing JOB_ID [--json]
   spotci runners list | pools list
+  spotci operations preview KIND TARGET [--limit N --duration-seconds N] [--generation N] [--size SIZE_ID]
+  spotci operations commit INTENT --idempotency-key KEY --confirm
+  spotci operations get ID | audit list
   spotci mcp serve --stdio [--profile NAME] [--url URL] [--account EMAIL]
 
 SPOTCI_URL sets the installation origin. Sign in once with spotci auth login.
 SPOTCI_AUTH_FILE selects the local credentials. SPOTCI_ID_TOKEN overrides
 the stored identity for one command. Without stored credentials, use gcloud.
-SPOTCI_GCLOUD selects the gcloud executable, e.g. gcloud-erik.
+SPOTCI_GCLOUD selects the gcloud executable.
 `
 
 type config struct {
@@ -58,10 +63,42 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	path := ""
 	rest := args[1:]
 	var id int64
-	var explain, mcp bool
+	var explain, showSizing, mcp bool
+	var writeBody map[string]any
+	var kind, target string
 	switch args[0] {
 	case "whoami", "doctor", "fleet":
 		path = "/v1/" + args[0]
+	case "audit":
+		if len(rest) == 0 || rest[0] != "list" {
+			return errors.New(usage)
+		}
+		path = contract.AuditPath
+		rest = rest[1:]
+	case "operations":
+		if len(rest) < 2 {
+			return errors.New(usage)
+		}
+		action := rest[0]
+		switch action {
+		case "preview":
+			if len(rest) < 3 {
+				return errors.New(usage)
+			}
+			kind, target = rest[1], rest[2]
+			writeBody = map[string]any{"kind": kind, "target": target}
+			path = contract.OperationPreviewPath
+			rest = rest[3:]
+		case "commit":
+			writeBody = map[string]any{"intent_id": rest[1]}
+			path = contract.OperationCommitPath
+			rest = rest[2:]
+		case "get":
+			path = contract.OperationsPath + url.PathEscape(rest[1])
+			rest = rest[2:]
+		default:
+			return errors.New(usage)
+		}
 	case "jobs", "runners", "pools", "mcp":
 		if len(rest) == 0 {
 			return errors.New(usage)
@@ -74,9 +111,10 @@ func run(args []string, out io.Writer, in io.Reader) error {
 			if args[0] == "mcp" {
 				return errors.New(usage)
 			}
-		case "get", "explain":
+		case "get", "explain", "sizing":
+			showSizing = action == "sizing" && args[0] == "jobs"
 			explain = action == "explain" && args[0] == "jobs"
-			if action == "explain" && !explain || args[0] == "mcp" {
+			if action == "explain" && !explain || action == "sizing" && !showSizing || args[0] == "mcp" {
 				return errors.New(usage)
 			}
 			if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
@@ -94,6 +132,8 @@ func run(args []string, out io.Writer, in io.Reader) error {
 			}
 			if explain && id > 0 {
 				path += "/explain"
+			} else if showSizing {
+				path += "/sizing"
 			}
 		case "serve":
 			if args[0] != "mcp" {
@@ -115,9 +155,14 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	flags.StringVar(&cfg.profile, "profile", os.Getenv("SPOTCI_PROFILE"), "installation profile")
 	query := url.Values{}
 	filters := map[string]*string{}
-	for _, name := range []string{"repository", "run_id", "attempt", "status", "pool", "limit", "cursor"} {
+	for _, name := range []string{"repository", "run_id", "attempt", "status", "pool", "limit", "cursor", "operation_id", "since", "until"} {
 		filters[name] = flags.String(strings.ReplaceAll(name, "_", "-"), "", "filter")
 	}
+	duration := flags.Int("duration-seconds", 0, "temporary limit duration")
+	generation := flags.Int64("generation", 0, "worker generation")
+	size := flags.String("size", "", "configured worker size ID")
+	key := flags.String("idempotency-key", "", "unique operation retry key")
+	confirm := flags.Bool("confirm", false, "confirm a reviewed operation")
 	flags.BoolVar(&cfg.json, "json", false, "JSON output")
 	flags.BoolVar(&cfg.stdio, "stdio", false, "stdio MCP")
 	if err := flags.Parse(rest); err != nil {
@@ -147,7 +192,56 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if id == 0 || explain {
+	if writeBody != nil {
+		switch path {
+		case contract.OperationPreviewPath:
+			switch kind {
+			case contract.ScalePool:
+				n, err := strconv.Atoi(*filters["limit"])
+				if err != nil || n < 1 || *duration < 1 {
+					return errors.New("scale_pool requires --limit and --duration-seconds")
+				}
+				writeBody["limit"], writeBody["duration_seconds"] = n, *duration
+			case contract.DrainRunner:
+				if *generation < 1 {
+					return errors.New("drain_runner requires --generation")
+				}
+				writeBody["generation"] = *generation
+			case contract.PinSize, contract.UndoSize, contract.AutoSize:
+				jobID, err := strconv.ParseInt(target, 10, 64)
+				if err != nil || jobID < 1 {
+					return errors.New("sizing operation target must be a positive job ID")
+				}
+				if kind == contract.PinSize {
+					if *size == "" {
+						return errors.New("pin_size requires --size")
+					}
+					writeBody["size"] = *size
+				}
+			case contract.PausePool, contract.ResumePool, contract.CancelRun:
+			default:
+				return errors.New("unknown operation kind")
+			}
+			if *confirm || *key != "" {
+				return errors.New("preview requires no confirmation or idempotency key")
+			}
+		case contract.OperationCommitPath:
+			if !*confirm || *key == "" {
+				return errors.New("commit requires --confirm and --idempotency-key; review the preview first")
+			}
+			writeBody["confirm"], writeBody["idempotency_key"] = true, *key
+		}
+		value, err := api.Write(ctx, path, writeBody)
+		if err != nil {
+			return err
+		}
+		encoder := json.NewEncoder(out)
+		if !cfg.json {
+			encoder.SetIndent("", "  ")
+		}
+		return encoder.Encode(value)
+	}
+	if id == 0 || explain || showSizing {
 		if explain && id == 0 {
 			fleet, err := api.Read(ctx, "/v1/fleet", nil)
 			if err != nil {
@@ -167,6 +261,9 @@ func run(args []string, out io.Writer, in io.Reader) error {
 		if cfg.account != "" && path == "/v1/whoami" && !strings.EqualFold(fmt.Sprint(value["account"]), cfg.account) {
 			return fmt.Errorf("selected account %s differs from authenticated account %s", cfg.account, value["account"])
 		}
+		if showSizing && !cfg.json {
+			return printSizing(out, value)
+		}
 		encoder := json.NewEncoder(out)
 		if !cfg.json {
 			encoder.SetIndent("", "  ")
@@ -185,6 +282,18 @@ func run(args []string, out io.Writer, in io.Reader) error {
 		fmt.Fprintf(out, " (%s)", value.Conclusion)
 	}
 	fmt.Fprintf(out, "\n%s\n", api.Link(id))
+	if value.Outcome != "" {
+		fmt.Fprintf(out, "Outcome: %s\n", value.Outcome)
+	}
+	if value.CancelRequested {
+		fmt.Fprintln(out, "Intentional run cancellation requested.")
+	}
+	if recovery := value.Recovery; recovery != nil {
+		fmt.Fprintf(out, "Recovery: %s — %s\n", recovery.Status, recovery.Message)
+		if recovery.RetryAttempt > 0 {
+			fmt.Fprintf(out, "Retry attempt %d; GitHub reported jobs %v\n", recovery.RetryAttempt, recovery.RerunJobIDs)
+		}
+	}
 	for _, e := range value.Events {
 		fmt.Fprintf(out, "%s  %s  %s\n", e.At.UTC().Format(time.RFC3339), e.Kind, e.Detail)
 	}

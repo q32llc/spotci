@@ -33,9 +33,16 @@ func (r reader) Read(ctx context.Context, path string, query url.Values) (map[st
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"account": r.identity.Email, "project": r.project, "installation_id": fleet["installation_id"], "role": r.identity.Role, "scopes": []string{r.identity.Scope}, "server_version": "0.2.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
+		return map[string]any{"account": r.identity.Email, "project": r.project, "installation_id": fleet["installation_id"], "role": r.identity.Role, "scopes": strings.Fields(r.identity.Scope), "server_version": "0.4.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
 	}
 	return r.api.Read(ctx, path, query)
+}
+
+func (r reader) Write(ctx context.Context, path string, body any) (map[string]any, error) {
+	if r.identity.Role != "operator" || !remoteauth.HasWrite(r.identity.Scope) {
+		return nil, errors.New("operator write access required")
+	}
+	return r.api.Write(ctx, path, body)
 }
 
 func main() {
@@ -63,7 +70,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	server, err := remoteauth.New(remoteauth.Config{Origin: origin, Project: project, GoogleClientID: creds.Web.ClientID, GoogleClientSecret: creds.Web.ClientSecret, AllowedEmail: os.Getenv("MCP_ALLOWED_EMAIL")}, store,
+	server, err := remoteauth.New(remoteauth.Config{Origin: origin, Project: project, GoogleClientID: creds.Web.ClientID, GoogleClientSecret: creds.Web.ClientSecret, AllowedEmail: os.Getenv("MCP_ALLOWED_EMAIL"), OperatorEmail: os.Getenv("SPOTCI_OPERATOR_EMAIL")}, store,
 		func(w http.ResponseWriter, req *http.Request, identity remoteauth.Identity) {
 			var rpc mcp.Request
 			w.Header().Set("Content-Type", "application/json")
@@ -81,7 +88,13 @@ func main() {
 				_ = json.NewEncoder(w).Encode(mcp.Response{JSONRPC: "2.0", Error: &mcp.RPCError{Code: -32600, Message: "Request ID required"}})
 				return
 			}
-			resp := mcp.Dispatch(req.Context(), rpc, reader{api: api, identity: identity, project: project, console: console})
+			if mcp.RequiresWriteScope(rpc) && !remoteauth.HasWrite(identity.Scope) {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", resource_metadata="%s/.well-known/oauth-protected-resource/mcp", scope="%s %s"`, origin, remoteauth.Scope, remoteauth.WriteScope))
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "insufficient_scope"})
+				return
+			}
+			resp := mcp.Dispatch(req.Context(), rpc, reader{api: api.ForActor(identity.Email, identity.Scope), identity: identity, project: project, console: console})
 			_ = json.NewEncoder(w).Encode(resp)
 		})
 	if err != nil {

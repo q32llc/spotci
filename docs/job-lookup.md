@@ -42,4 +42,6 @@ For a local MCP client, configure a stdio server pointing to your built executab
 }
 ```
 
-The C1 read-only `explain_job` tool accepts a numeric `job_id` and returns the same job object as the CLI with the console link. Its stdout is reserved for protocol messages. The complete remote MCP authorization and queue explanation experience follows C2.
+The read-only `explain_job` tool accepts a numeric `job_id` or diagnoses the oldest waiting job. It returns observations, the capacity constraint and next step, with a console link. Its stdout is reserved for protocol messages. To explore fleet state and see the available commands, use `spotci fleet --json`, `spotci jobs list --json` and `spotci doctor --json`.
+
+For remote MCP, open **Connect agent** in the console and use the URL provided for your installation. Sign in with your authorized Google account and grant read access. See the [agent connection guide](agent/README.md).

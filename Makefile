@@ -1,4 +1,4 @@
-.PHONY: test build bootstrap demo-job demo-selfhost demo-queue
+.PHONY: test build bootstrap demo-job demo-selfhost demo-queue demo-recovery
 
 test:
 	go test -race ./...
@@ -22,3 +22,10 @@ demo-selfhost:
 
 demo-queue:
 	./scripts/demo-queue.sh
+
+demo-recovery:
+	./scripts/demo-recovery.sh
+
+.PHONY: demo-sizing
+demo-sizing:
+	./scripts/demo-sizing.sh

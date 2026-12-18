@@ -26,7 +26,7 @@ func summarize(job contract.Job, pool string, now time.Time) contract.JobSummary
 	out := contract.JobSummary{
 		ID: job.ID, InstallationID: job.InstallationID, Repository: job.Repository, RunID: job.RunID,
 		Attempt: job.Attempt, SHA: job.SHA, Ref: job.Ref, Name: job.Name, Status: job.Status,
-		Conclusion: job.Conclusion, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
+		Conclusion: job.Conclusion, CancelRequested: job.CancelRequested, Outcome: jobOutcome(job), Recovery: job.Recovery, Sizing: job.Sizing, WorkflowID: job.WorkflowID, Workflow: job.Workflow, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
 		RunnerName: job.RunnerName, InstanceID: job.InstanceID, Generation: job.Generation,
 		Pool: pool, ObservedAt: job.ObservedAt, ConsoleURL: fmt.Sprintf("/jobs/%d", job.ID),
 	}
@@ -54,7 +54,18 @@ func summarize(job contract.Job, pool string, now time.Time) contract.JobSummary
 }
 
 func (s *Server) describePool(v poolView, now time.Time) contract.Pool {
-	p := contract.Pool{ID: s.cfg.Pool, Limit: 1, ObservedAt: now, SourceObservedAt: nonzeroTime(v.ObservedAt), ConsoleURL: "/pools/" + url.PathEscape(s.cfg.Pool)}
+	p := contract.Pool{ID: s.cfg.Pool, Limit: v.Policy.limit(now, s.hardLimit()), BaseLimit: 1, HardLimit: s.hardLimit(), Paused: v.Policy.Paused, Version: v.Policy.Version, ScaleExpiresAt: nonzeroTime(v.Policy.ScaleExpiresAt), ObservedAt: now, SourceObservedAt: nonzeroTime(v.ObservedAt), ConsoleURL: "/pools/" + url.PathEscape(s.cfg.Pool)}
+	if s.cfg.sizingEnabled() {
+		p.DefaultSize = s.cfg.DefaultSize
+		p.ConfiguredSizes = s.cfg.sizingPolicy().Sizes
+		p.SpeculativeBudgetMicros = s.cfg.PrewarmBudgetMicros
+		p.SpeculativeReservedMicros = v.WarmReservedMicros
+		for _, w := range v.Workers {
+			if w.Phase == "warm" {
+				p.WarmWorkers++
+			}
+		}
+	}
 	for _, j := range v.Active {
 		switch j.Status {
 		case "queued":
@@ -63,9 +74,7 @@ func (s *Server) describePool(v poolView, now time.Time) contract.Pool {
 			p.Running++
 		}
 	}
-	if v.Worker != nil {
-		p.WorkerCount = 1
-	}
+	p.WorkerCount = len(v.Workers)
 	return p
 }
 
@@ -82,7 +91,7 @@ func describeRunner(w *worker, pool string) contract.Runner {
 		job = w.Candidate
 	}
 	return contract.Runner{ID: runnerID(w), Name: w.RunnerName, InstanceID: w.InstanceID, Generation: w.Generation,
-		Phase: w.Phase, JobID: job, ObservedAt: w.Seen, Pool: pool, Events: append([]contract.Event{}, w.Events...),
+		Phase: w.Phase, MachineType: w.Size, WorkerPool: w.PoolName, Draining: w.DrainOperation != "", JobID: job, ObservedAt: w.Seen, Pool: pool, Events: append([]contract.Event{}, w.Events...),
 		ConsoleURL: "/runners/" + url.PathEscape(runnerID(w)),
 	}
 }
@@ -121,45 +130,71 @@ func (s *Server) explain(job contract.Job, v poolView, now time.Time) contract.E
 		out.NextStep = "Review the job result and timeline."
 		return out
 	}
-	w := v.Worker
-	if w != nil {
+	if job.CancelRequested {
+		out.Reason = "cancellation_requested"
+		out.Message = "Cancellation was recorded for this GitHub run."
+		out.NextStep = "Wait for GitHub to confirm the run outcome."
+		return out
+	}
+	if v.Policy.Paused {
+		out.Reason = "pool_paused"
+		out.Message = "The pool is paused. New capacity will not start."
+		out.NextStep = "Resume the pool to admit waiting work."
+		return out
+	}
+	var workers []*worker
+	for _, w := range v.Workers {
+		workers = append(workers, w)
+	}
+	sort.Slice(workers, func(i, j int) bool { return runnerID(workers[i]) < runnerID(workers[j]) })
+	var running []int64
+	for _, w := range workers {
 		out.Evidence = append(out.Evidence, contract.Event{Kind: "worker_seen", At: w.Seen, Source: "worker", Detail: "Worker " + runnerID(w) + " phase " + w.Phase})
 		for _, active := range v.Active {
 			if active.ID == w.Assigned && active.Status == "in_progress" && active.ID != job.ID {
-				out.Reason = "pool_limit"
-				out.Message = fmt.Sprintf("The pool limit is %d. Its worker is running job %d.", out.Pool.Limit, active.ID)
-				out.NextStep = "Wait for the running job to finish and release the worker."
+				running = append(running, active.ID)
 				for _, e := range active.Events {
 					if e.Kind == "running" {
 						e.Detail = fmt.Sprintf("Running job %d started", active.ID)
 						out.Evidence = append(out.Evidence, e)
 					}
 				}
-				if now.Sub(w.Seen) > 2*time.Minute {
-					out.Missing = append(out.Missing, "recent worker heartbeat")
-				}
-				return out
 			}
 		}
-		switch w.Phase {
-		case "retire":
-			out.Reason = "worker_retiring"
-			out.Message = "The pool worker is retiring before new capacity can start."
-		case "boot", "claiming":
-			out.Reason = "worker_booting"
-			out.Message = "The pool worker is starting or registering with GitHub."
-		default:
-			out.Reason = "awaiting_assignment"
-			out.Message = "A worker is registered. GitHub has not reported assignment to this job."
+		if now.Sub(w.Seen) > 2*time.Minute {
+			out.Missing = append(out.Missing, "recent worker heartbeat")
 		}
-		out.NextStep = "Refresh to follow the worker and GitHub assignment."
+	}
+	if len(running) >= out.Pool.Limit {
+		out.Reason = "pool_limit"
+		out.Message = fmt.Sprintf("The pool limit is %d. Its workers are running jobs %v.", out.Pool.Limit, running)
+		out.NextStep = "Wait for a running job to finish or temporarily raise the pool limit."
 		return out
 	}
-	if !v.RequestedAt.IsZero() {
+	if len(v.Requests) > 0 {
 		out.Reason = "capacity_requested"
 		out.Message = "The controller requested a worker and has not observed its supervisor yet."
-		out.Evidence = append(out.Evidence, contract.Event{Kind: "capacity_requested", At: v.RequestedAt, Source: "controller", Detail: "Pool requested worker"})
 		out.NextStep = "Wait for the worker to boot."
+		return out
+	}
+	for _, w := range workers {
+		switch w.Phase {
+		case "boot", "claiming":
+			out.Reason = "worker_booting"
+			out.Message = "A pool worker is starting or registering with GitHub."
+		case "retire":
+			out.Reason = "worker_retiring"
+			out.Message = "A pool worker is retiring."
+		default:
+			continue
+		}
+		out.NextStep = "Refresh to follow worker progress."
+		return out
+	}
+	if len(workers) > len(running) {
+		out.Reason = "awaiting_assignment"
+		out.Message = "A worker is registered and GitHub has not reported an assignment."
+		out.NextStep = "Refresh to follow GitHub assignment."
 		return out
 	}
 	out.Reason = "awaiting_capacity"
@@ -329,6 +364,10 @@ func (s *Server) explainHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
+	if err := s.currentSizing(r.Context(), &job); err != nil {
+		fail(w, 503, "sizing unavailable")
+		return
+	}
 	writeJSON(w, s.explain(job, v, s.now().UTC()))
 }
 
@@ -360,9 +399,11 @@ func (s *Server) runnersHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	if id != "" {
-		if v.Worker != nil && runnerID(v.Worker) == id {
-			writeJSON(w, describeRunner(v.Worker, s.cfg.Pool))
-			return
+		for _, wkr := range v.Workers {
+			if runnerID(wkr) == id {
+				writeJSON(w, describeRunner(wkr, s.cfg.Pool))
+				return
+			}
 		}
 		wr, err := s.store.ReadWorker(r.Context(), id)
 		if errors.Is(err, ErrNotFound) {
@@ -400,15 +441,16 @@ func (s *Server) runnersHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := contract.RunnerPage{ObservedAt: s.now().UTC(), Runners: []contract.Runner{}}
-	activeID := ""
-	if v.Worker != nil {
-		activeID = runnerID(v.Worker)
+	activeIDs := map[string]bool{}
+	for _, wkr := range v.Workers {
+		activeID := runnerID(wkr)
+		activeIDs[activeID] = true
 		if before == "" || activeID < before {
-			out.Runners = append(out.Runners, describeRunner(v.Worker, s.cfg.Pool))
+			out.Runners = append(out.Runners, describeRunner(wkr, s.cfg.Pool))
 		}
 	}
 	for _, wr := range history {
-		if runnerID(&wr) != activeID {
+		if !activeIDs[runnerID(&wr)] {
 			out.Runners = append(out.Runners, describeRunner(&wr, s.cfg.Pool))
 		}
 	}
@@ -418,4 +460,34 @@ func (s *Server) runnersHTTP(w http.ResponseWriter, r *http.Request) {
 		out.NextCursor = base64.RawURLEncoding.EncodeToString([]byte("runner/" + out.Runners[len(out.Runners)-1].ID))
 	}
 	writeJSON(w, out)
+}
+
+func jobOutcome(job contract.Job) string {
+	if job.Status == "completed" && job.Conclusion == "success" {
+		return "success"
+	}
+	if job.Status == "completed" && job.Conclusion == "cancelled" {
+		return "canceled"
+	}
+	started, exited, loss := false, false, false
+	for _, event := range job.Events {
+		switch event.Kind {
+		case "running":
+			started = true
+		case "worker_exit":
+			exited = true
+		case "worker_lost":
+			loss = true
+		}
+	}
+	if loss {
+		return "infrastructure_loss"
+	}
+	if job.Status != "completed" {
+		return ""
+	}
+	if started && exited && job.Conclusion == "failure" {
+		return "job_failure"
+	}
+	return "missing_evidence"
 }

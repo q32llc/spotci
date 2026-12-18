@@ -141,3 +141,25 @@ func TestRedirectValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestOperatorScopePolicy(t *testing.T) {
+	server := &Server{config: Config{AllowedEmail: "viewer@example.org", OperatorEmail: "operator@example.org"}}
+	if normalized, ok := normalizeScope("spotci.write spotci.read"); !ok || normalized != "spotci.read spotci.write" {
+		t.Fatal("step-up scope cannot be normalized")
+	}
+	for _, scope := range []string{"spotci.write", "spotci.read other", "bogus"} {
+		if _, ok := normalizeScope(scope); ok {
+			t.Errorf("unexpected scope allowed: %s", scope)
+		}
+	}
+	if server.allowedScope("viewer@example.org", Scope+" "+WriteScope) {
+		t.Fatal("viewer granted write scope")
+	}
+	if !server.allowedScope("viewer@example.org", Scope) || !server.allowedScope("operator@example.org", Scope+" "+WriteScope) {
+		t.Fatal("expected scope denied")
+	}
+	server.config.OperatorEmail = ""
+	if server.allowedScope("operator@example.org", Scope+" "+WriteScope) {
+		t.Fatal("removed operator still granted write scope")
+	}
+}

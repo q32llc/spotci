@@ -87,6 +87,18 @@ resource "google_firestore_database" "state" {
   type                    = "DATASTORE_MODE"
   delete_protection_state = "DELETE_PROTECTION_ENABLED"
 }
+resource "google_firestore_index" "ordered_history" {
+  for_each    = toset(["SpotCIJobIndex", "SpotCIWorker", "SpotCIAudit", "SpotCIAuditByOperation"])
+  project     = var.project
+  database    = google_firestore_database.state.name
+  collection  = each.key
+  query_scope = "COLLECTION_RECURSIVE"
+  api_scope   = "DATASTORE_MODE_API"
+  fields {
+    field_path = "__name__"
+    order      = "DESCENDING"
+  }
+}
 resource "google_firestore_database" "mcp_auth" {
   project                 = var.project
   name                    = "spotci-mcp-auth"
