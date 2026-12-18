@@ -117,24 +117,39 @@ else
   runner_image=$(cd "$workspace" && GCLOUD="$GCLOUD" IMAGE_BUCKET="$build_bucket" IMAGE_BUILDER_SERVICE_ACCOUNT="spotci-image-builder@$PROJECT.iam.gserviceaccount.com" IMAGE_SUBNETWORK=spotci-workers ./image/build.sh "$PROJECT" "$ZONE" "$release_id")
   [[ "$runner_image" == *"/images/"* ]] || { echo 'Image builder did not return an image URL' >&2; exit 1; }
 fi
-if [[ ${BUILD_ONLY:-0} == 1 ]]; then
-  python3 - "$revision" "$service_image" "$runner_image" <<'PYBUILD'
-import json, sys
-print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:])),indent=2))
-PYBUILD
-  exit 0
-fi
-if [[ -n ${VERIFIED_RELEASE_MANIFEST:-} && -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed_pool != null' <<< "$SPOTCI_CONTAINER_CONFIG" >/dev/null; then
-  SPOTCI_CONTAINER_HOST_IMAGE=$(jq -er .container_host_image "$VERIFIED_RELEASE_MANIFEST")
-  SPOTCI_CONTAINER_HOST_IMAGE_ID=$(jq -er .container_host_image_id "$VERIFIED_RELEASE_MANIFEST")
-fi
-if [[ -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed_pool != null' <<< "$SPOTCI_CONTAINER_CONFIG" >/dev/null; then
+verify_container_host_image() {
   : "${SPOTCI_CONTAINER_HOST_IMAGE:?set immutable container host image URL}"
   : "${SPOTCI_CONTAINER_HOST_IMAGE_ID:?set pinned container host image numeric ID}"
-  [[ "$SPOTCI_CONTAINER_HOST_IMAGE" =~ ^https://www\.googleapis\.com/compute/v1/projects/([a-z0-9-]+)/global/images/([a-z0-9-]+)$ ]] || { echo 'Invalid container host image URL' >&2; exit 1; }
-  host_image_project=${BASH_REMATCH[1]}
-  host_image_name=${BASH_REMATCH[2]}
-  [[ $("$GCLOUD" compute images describe "$host_image_name" --project="$host_image_project" --format='value(id)') == "$SPOTCI_CONTAINER_HOST_IMAGE_ID" ]] || { echo 'Container host image identity mismatch' >&2; exit 1; }
+  [[ "$SPOTCI_CONTAINER_HOST_IMAGE" =~ ^https://www\.googleapis\.com/compute/v1/projects/([a-z0-9-]+)/global/images/([a-z0-9-]+)$ ]] || { echo 'Invalid container host image URL' >&2; return 1; }
+  local host_image_project=${BASH_REMATCH[1]} host_image_name=${BASH_REMATCH[2]}
+  [[ $("$GCLOUD" compute images describe "$host_image_name" --project="$host_image_project" --format='value(id)') == "$SPOTCI_CONTAINER_HOST_IMAGE_ID" ]] || { echo 'Container host image identity mismatch' >&2; return 1; }
+}
+managed_container=false
+if [[ -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed_pool != null' <<< "$SPOTCI_CONTAINER_CONFIG" >/dev/null; then managed_container=true; fi
+if [[ -n ${VERIFIED_RELEASE_MANIFEST:-} && "$managed_container" == true ]]; then
+  SPOTCI_CONTAINER_HOST_IMAGE=$(jq -er .container_host_image "$VERIFIED_RELEASE_MANIFEST")
+  SPOTCI_CONTAINER_HOST_IMAGE_ID=$(jq -er .container_host_image_id "$VERIFIED_RELEASE_MANIFEST")
+elif [[ -n ${RELEASE_MANIFEST:-} ]] && jq -e '.container_host_image and .container_host_image_id' "$RELEASE_MANIFEST" >/dev/null; then
+  SPOTCI_CONTAINER_HOST_IMAGE=$(jq -er .container_host_image "$RELEASE_MANIFEST")
+  SPOTCI_CONTAINER_HOST_IMAGE_ID=$(jq -er .container_host_image_id "$RELEASE_MANIFEST")
+elif [[ -z ${VERIFIED_RELEASE_MANIFEST:-} && -z ${SPOTCI_CONTAINER_HOST_IMAGE:-} ]] && [[ -n ${CONTAINER_RUNNER_IMAGES:-} || "$managed_container" == true ]]; then
+  : "${ZONE:?set image build zone}"
+  container_images=${CONTAINER_RUNNER_IMAGES:-}
+  if [[ -z "$container_images" ]]; then container_images=$(jq -er '.routes[].approval.image' <<< "$SPOTCI_CONTAINER_CONFIG" | sort -u); fi
+  host_build_id=${release_id:-"${revision:0:12}-$(date -u +%Y%m%d%H%M%S)"}
+  SPOTCI_CONTAINER_HOST_IMAGE=$(cd "$workspace" && GCLOUD="$GCLOUD" IMAGE_BUCKET="${PROJECT}-spotci-build" IMAGE_BUILDER_SERVICE_ACCOUNT="spotci-image-builder@$PROJECT.iam.gserviceaccount.com" IMAGE_SUBNETWORK=spotci-workers IMAGE_EXECUTOR=container CONTAINER_RUNNER_IMAGES="$container_images" ./image/build.sh "$PROJECT" "$ZONE" "$host_build_id")
+  SPOTCI_CONTAINER_HOST_IMAGE_ID=$("$GCLOUD" compute images describe "${SPOTCI_CONTAINER_HOST_IMAGE##*/}" --project="$PROJECT" --format='value(id)')
+fi
+if [[ "$managed_container" == true || -n ${SPOTCI_CONTAINER_HOST_IMAGE:-} || -n ${SPOTCI_CONTAINER_HOST_IMAGE_ID:-} ]]; then verify_container_host_image; fi
+if [[ ${BUILD_ONLY:-0} == 1 ]]; then
+  python3 - "$revision" "$service_image" "$runner_image" "${SPOTCI_CONTAINER_HOST_IMAGE:-}" "${SPOTCI_CONTAINER_HOST_IMAGE_ID:-}" <<'PYBUILD'
+import json, sys
+result = dict(zip(('revision','service_image','runner_image'),sys.argv[1:4]))
+if sys.argv[4]:
+    result.update(container_host_image=sys.argv[4], container_host_image_id=sys.argv[5])
+print(json.dumps(result,indent=2))
+PYBUILD
+  exit 0
 fi
 build_runtime_args
 if [[ ${IAP_INITIAL_SETUP:-0} == 1 ]]; then
@@ -168,6 +183,7 @@ if ! apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$servic
         runtime_settings=$previous_settings
         jq -e --arg project "$PROJECT" --arg region "$REGION" '.project==$project and .region==$region' <<< "$runtime_settings" >/dev/null
         restore_runtime_settings
+        if [[ -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed_pool != null' <<< "$SPOTCI_CONTAINER_CONFIG" >/dev/null; then verify_container_host_image; fi
         build_runtime_args
       fi
       apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$old_service" -var="runner_image=$old_runner" -var="enable_remote_mcp=$old_mcp"

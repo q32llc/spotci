@@ -64,7 +64,10 @@ if [[ "$executor" == container ]]; then
     cp image/container-host-provision.sh "$directory/provision.sh"
     cp image/{spotci-container-host.service,sanitize.sh} "$directory/"
     printf '%s\n' "$CONTAINER_RUNNER_IMAGES" > "$directory/container-images.txt"
-    tar -C "$directory" -czf "$directory/bundle.tar.gz" provision.sh sanitize.sh spotci-container-host.service container-images.txt spotci-supervisor
+    registry_host=${CONTAINER_REGISTRY_HOST:-}
+    if [[ -n "$registry_host" && ! "$registry_host" =~ ^[a-z0-9-]+-docker\.pkg\.dev$ ]]; then echo 'Invalid container build registry hostname' >&2; exit 1; fi
+    printf '%s\n' "$registry_host" > "$directory/container-registry.txt"
+    tar -C "$directory" -czf "$directory/bundle.tar.gz" provision.sh sanitize.sh spotci-container-host.service container-images.txt container-registry.txt spotci-supervisor
 else
     cp image/{provision.sh,sanitize.sh,runner.env,spotci-supervisor.service,spotci-worker-isolate,install-rootless-docker.sh} "$directory"
     tar -C "$directory" -czf "$directory/bundle.tar.gz" provision.sh sanitize.sh runner.env spotci-supervisor.service spotci-worker-isolate install-rootless-docker.sh spotci-supervisor
