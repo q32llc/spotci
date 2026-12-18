@@ -20,6 +20,22 @@ variable "github_app_id" { type = string }
 variable "github_installation_id" { type = string }
 variable "github_runner_group_id" { type = string }
 variable "viewer_member" { type = string }
+variable "operator_member" {
+  type    = string
+  default = ""
+  validation {
+    condition     = var.operator_member == "" || startswith(var.operator_member, "user:")
+    error_message = "Specify an explicit Google user for the operator."
+  }
+}
+variable "max_capacity" {
+  type    = number
+  default = 2
+  validation {
+    condition     = var.max_capacity >= 1 && var.max_capacity <= 20 && floor(var.max_capacity) == var.max_capacity
+    error_message = "Set a bounded integer capacity limit from 1 to 20."
+  }
+}
 variable "enable_iap" {
   type    = bool
   default = true
@@ -59,6 +75,8 @@ locals {
     WORKER_SERVICE_ACCOUNT = local.accounts.worker
     API_SERVICE_ACCOUNT    = local.accounts.console
     MCP_SERVICE_ACCOUNT    = var.enable_remote_mcp ? local.accounts.mcp : ""
+    SPOTCI_OPERATOR_EMAIL  = trimprefix(var.operator_member, "user:")
+    SPOTCI_MAX_CAPACITY    = tostring(var.max_capacity)
     HISTORY_BUCKET         = "${var.project}-spotci-history"
   }
 }
@@ -149,6 +167,10 @@ resource "google_cloud_run_v2_service" "console" {
         name  = "MCP_URL"
         value = var.enable_remote_mcp ? "${local.mcp_origin}/mcp" : ""
       }
+      env {
+        name  = "SPOTCI_OPERATOR_EMAIL"
+        value = trimprefix(var.operator_member, "user:")
+      }
       startup_probe {
         http_get { path = "/health" }
         period_seconds    = 5
@@ -176,6 +198,7 @@ resource "google_cloud_run_v2_service" "mcp" {
           CONSOLE_URL              = local.console_url
           MCP_ORIGIN               = local.mcp_origin
           MCP_ALLOWED_EMAIL        = trimprefix(var.viewer_member, "user:")
+          SPOTCI_OPERATOR_EMAIL    = trimprefix(var.operator_member, "user:")
           GOOGLE_OAUTH_CLIENT_FILE = "/secrets/mcp/client.json"
         }
         content {
@@ -233,6 +256,14 @@ resource "google_iap_web_cloud_run_service_iam_member" "console_viewer" {
   cloud_run_service_name = google_cloud_run_v2_service.console.name
   role                   = "roles/iap.httpsResourceAccessor"
   member                 = var.viewer_member
+}
+resource "google_iap_web_cloud_run_service_iam_member" "console_operator" {
+  count                  = var.enable_iap && var.operator_member != "" && var.operator_member != var.viewer_member ? 1 : 0
+  project                = var.project
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.console.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = var.operator_member
 }
 resource "google_cloud_scheduler_job" "reconcile" {
   region   = var.region

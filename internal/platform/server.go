@@ -23,11 +23,22 @@ import (
 
 type Config struct {
 	Mode, Project, Region, Pool, Org, Repository, AppID, PrivateKeyFile, WebhookSecretFile, ControllerURL, Queue, TaskSA, WorkerSA, APISA, MCPSA string
+	OperatorEmail                                                                                                                                string
+	MaxCapacity                                                                                                                                  int
 	InstallationID, RunnerGroupID                                                                                                                int64
 }
 
 func ConfigFromEnv() (Config, error) {
 	c := Config{Mode: os.Getenv("MODE"), Project: os.Getenv("PROJECT_ID"), Region: os.Getenv("REGION"), Pool: os.Getenv("POOL_NAME"), Org: os.Getenv("GITHUB_ORG"), Repository: os.Getenv("GITHUB_REPOSITORY"), AppID: os.Getenv("GITHUB_APP_ID"), PrivateKeyFile: os.Getenv("GITHUB_PRIVATE_KEY_FILE"), WebhookSecretFile: os.Getenv("GITHUB_WEBHOOK_SECRET_FILE"), ControllerURL: strings.TrimRight(os.Getenv("CONTROLLER_URL"), "/"), Queue: os.Getenv("TASK_QUEUE"), TaskSA: os.Getenv("TASK_SERVICE_ACCOUNT"), WorkerSA: os.Getenv("WORKER_SERVICE_ACCOUNT"), APISA: os.Getenv("API_SERVICE_ACCOUNT"), MCPSA: os.Getenv("MCP_SERVICE_ACCOUNT")}
+	c.OperatorEmail = strings.ToLower(strings.TrimSpace(os.Getenv("SPOTCI_OPERATOR_EMAIL")))
+	c.MaxCapacity = 2
+	if raw := os.Getenv("SPOTCI_MAX_CAPACITY"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 10 {
+			return c, errors.New("SPOTCI_MAX_CAPACITY must be 1–10")
+		}
+		c.MaxCapacity = n
+	}
 	c.InstallationID, _ = strconv.ParseInt(os.Getenv("GITHUB_INSTALLATION_ID"), 10, 64)
 	c.RunnerGroupID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUNNER_GROUP_ID"), 10, 64)
 	if c.Mode != "controller" && c.Mode != "webhook" {
@@ -125,6 +136,10 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET "+contract.RunnersPath+"/{id}", s.readHandler(s.runnersHTTP))
 		mux.HandleFunc("GET "+contract.PoolsPath, s.readHandler(s.poolsHTTP))
 		mux.HandleFunc("GET "+contract.PoolsPath+"/{id}", s.readHandler(s.poolsHTTP))
+		mux.HandleFunc("POST "+contract.OperationPreviewPath, s.previewHTTP)
+		mux.HandleFunc("POST "+contract.OperationCommitPath, s.commitHTTP)
+		mux.HandleFunc("GET "+contract.OperationsPath+"{id}", s.readHandler(s.operationHTTP))
+		mux.HandleFunc("GET "+contract.AuditPath, s.readHandler(s.auditHTTP))
 	}
 	return mux
 }
@@ -210,6 +225,7 @@ func (s *Server) jobHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "job unavailable")
 		return
 	}
+	job.Outcome = jobOutcome(job)
 	writeJSON(w, job)
 }
 
@@ -432,6 +448,7 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 				in.Attempt = old.Attempt
 			}
 			in.Events = old.Events
+			in.Recovery = old.Recovery
 			in.InstanceID = old.InstanceID
 			in.Generation = old.Generation
 			if in.Ref == "" {
@@ -465,7 +482,14 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			in.Events = mergeStage(in.Events, fact)
 		}
 		if in.RunnerName != "" && rank(in.Status) >= 2 {
-			if wr := st.Worker; wr != nil && wr.RunnerName == in.RunnerName {
+			var matching *worker
+			for _, wr := range st.Workers {
+				if wr.RunnerName == in.RunnerName {
+					matching = wr
+					break
+				}
+			}
+			if wr := matching; wr != nil {
 				if associateWorker(&in, wr) && in.Status == "completed" {
 					wr.Phase = "retire"
 				}
@@ -480,6 +504,13 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 					}
 				}
 			}
+		}
+		var cancelled bool
+		if err := j.GetMeta(cancelledRunKind, strconv.FormatInt(in.RunID, 10), &cancelled); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if cancelled {
+			in.CancelRequested = true
 		}
 		if in.Status == "completed" {
 			delete(st.Active, in.ID)

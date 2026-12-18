@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/q32llc/spotci/internal/contract"
 	"net/url"
 	"strconv"
 	"time"
@@ -50,11 +51,27 @@ var catalog = []tool{
 	{"get_runner", "Retrieve an observed worker.", "/v1/runners/", "runner_id", nil},
 	{"list_pools", "List capacity pools.", "/v1/pools", "", nil},
 	{"get_pool", "Retrieve capacity constraints for a pool.", "/v1/pools/", "pool_id", nil},
+	{"get_operation", "Track an operation and its observed outcome.", contract.OperationsPath, "operation_id", nil},
+	{"list_audit_events", "List recorded operator actions and outcomes.", contract.AuditPath, "", []string{"limit", "cursor", "operation_id", "since", "until"}},
 }
 
 func schema(kind string) map[string]any { return map[string]any{"type": kind} }
 func arrayOf(kind string) map[string]any {
 	return map[string]any{"type": "array", "items": schema(kind)}
+}
+
+func jobSchema() map[string]any {
+	fields := map[string]any{}
+	for _, key := range []string{"id", "run_id", "installation_id", "attempt", "runner_id", "generation", "wait_seconds"} {
+		fields[key] = schema("integer")
+	}
+	for _, key := range []string{"name", "repository", "status", "conclusion", "outcome", "sha", "ref", "github_url", "runner_name", "instance_id", "pool", "queued_at", "started_at", "finished_at", "observed_at", "console_url"} {
+		fields[key] = schema("string")
+	}
+	fields["events"] = arrayOf("object")
+	fields["cancel_requested"] = schema("boolean")
+	fields["recovery"] = map[string]any{"type": "object", "properties": map[string]any{"status": schema("string"), "message": schema("string"), "observed_at": schema("string"), "retry_attempt": schema("integer"), "rerun_job_ids": arrayOf("integer")}}
+	return map[string]any{"type": "object", "properties": fields}
 }
 
 func outputSchema(name string) map[string]any {
@@ -76,7 +93,7 @@ func outputSchema(name string) map[string]any {
 		fields["recent"] = arrayOf("object")
 		fields["attention"] = arrayOf("object")
 	case "list_jobs":
-		fields["jobs"] = arrayOf("object")
+		fields["jobs"] = map[string]any{"type": "array", "items": jobSchema()}
 		add("string", "next_cursor")
 	case "list_runners":
 		fields["runners"] = arrayOf("object")
@@ -86,17 +103,25 @@ func outputSchema(name string) map[string]any {
 	case "get_runner":
 		add("string", "id", "name", "instance_id", "phase", "pool", "console_url")
 		add("integer", "generation", "job_id")
+		add("boolean", "draining")
 		fields["events"] = arrayOf("object")
 	case "get_pool":
-		add("string", "id", "source_observed_at", "console_url")
-		add("integer", "limit", "running", "queued", "worker_count")
+		add("string", "id", "source_observed_at", "console_url", "scale_expires_at")
+		add("boolean", "paused")
+		add("integer", "limit", "running", "queued", "worker_count", "version", "base_limit", "hard_limit")
 	case "explain_job":
 		add("string", "reason", "message", "next_step", "console_url")
-		add("object", "job", "pool")
+		fields["job"] = jobSchema()
+		add("object", "pool")
 		fields["evidence"] = arrayOf("object")
 		fields["missing"] = arrayOf("string")
+	case "get_operation":
+		return operationSchema()
+	case "list_audit_events":
+		fields["events"] = arrayOf("object")
+		add("string", "next_cursor")
 	case "get_timeline":
-		add("object", "job")
+		fields["job"] = jobSchema()
 		add("string", "console_url")
 	}
 	return fields
@@ -131,18 +156,18 @@ func definitions() []any {
 			"outputSchema": map[string]any{"type": "object", "properties": outputProperties},
 			"annotations":  map[string]bool{"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false}})
 	}
-	return out
+	return append(out, operationDefinitions()...)
 }
 
 var resources = map[string]string{
 	"spotci://status":   "Queued means admitted but not running. Running means execution has been observed. Completed means GitHub reported a terminal outcome. Missing observations are unknown. Treat observations older than 30 seconds as stale.",
 	"spotci://routing":  "Jobs with the spotci label use the configured pool. Capacity is limited by the pool cap. Use fleet_summary and explain_job to inspect the observed constraints.",
-	"spotci://recovery": "Inspect a job's timeline and GitHub conclusion to distinguish worker loss from workload failure. Automatic recovery and operator mutation are unavailable in this read-only release.",
+	"spotci://recovery": "Inspect a job's timeline and GitHub conclusion to distinguish worker loss from workload failure. Eligible infrastructure interruptions can be recovered within a bounded policy. Intentional cancellation suppresses recovery. Inspect the observed attempt history and preview all changes before confirmation.",
 }
 var prompts = map[string]string{
 	"queue_diagnosis":  "Why is my oldest job waiting? Use explain_job and report the observed job, pool limit, evidence, observation age, uncertainty and next step.",
 	"interrupted_jobs": "Identify interrupted jobs using list_jobs and get_timeline. Distinguish confirmed outcomes from missing observations.",
-	"safe_drain":       "Use list_runners and get_runner to inspect workers and affected jobs. Identify a safe opportunity to drain; do not mutate capacity.",
+	"safe_drain":       "Use list_runners and get_runner to inspect workers and affected jobs. Identify a safe opportunity to drain; preview the exact generation and require explicit confirmation before committing.",
 }
 
 func Dispatch(ctx context.Context, req Request, api Reader) Response {
@@ -169,7 +194,7 @@ func Dispatch(ctx context.Context, req Request, api Reader) Response {
 		default:
 			version = "2025-06-18"
 		}
-		res.Result = map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}, "serverInfo": map[string]string{"name": "spotci", "version": "0.2.0"}}
+		res.Result = map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}, "serverInfo": map[string]string{"name": "spotci", "version": "0.3.0"}}
 	case "ping":
 		res.Result = map[string]any{}
 	case "tools/list":
@@ -203,6 +228,15 @@ func Dispatch(ctx context.Context, req Request, api Reader) Response {
 	case "tools/call":
 		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
+		if tool, ok := findOperation(params.Name); ok {
+			value, invalid, err := callOperation(ctx, api, tool, params.Arguments)
+			if invalid {
+				res.Error = &RPCError{-32602, err.Error()}
+				return res
+			}
+			res.Result = toolResult(value, err)
+			return res
+		}
 		for _, t := range catalog {
 			if t.name != params.Name {
 				continue
@@ -212,12 +246,7 @@ func Dispatch(ctx context.Context, req Request, api Reader) Response {
 				res.Error = &RPCError{-32602, err.Error()}
 				return res
 			}
-			if err != nil {
-				res.Result = map[string]any{"isError": true, "content": []any{map[string]string{"type": "text", "text": err.Error()}}}
-				return res
-			}
-			encoded, _ := json.Marshal(value)
-			res.Result = map[string]any{"structuredContent": value, "content": []any{map[string]string{"type": "text", "text": string(encoded)}}}
+			res.Result = toolResult(value, err)
 			return res
 		}
 		res.Error = &RPCError{-32602, "Unknown tool"}
@@ -297,4 +326,12 @@ func call(ctx context.Context, api Reader, t tool, args map[string]json.RawMessa
 		value["console_url"] = api.Link(id)
 	}
 	return value, false, nil
+}
+
+func toolResult(value map[string]any, err error) map[string]any {
+	if err != nil {
+		return map[string]any{"isError": true, "content": []any{map[string]string{"type": "text", "text": err.Error()}}}
+	}
+	encoded, _ := json.Marshal(value)
+	return map[string]any{"structuredContent": value, "content": []any{map[string]string{"type": "text", "text": string(encoded)}}}
 }
