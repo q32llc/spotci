@@ -12,6 +12,8 @@ Execute this file in order. Start at the earliest outcome missing from the check
 
 ## C1 · Watch SpotCI build itself
 
+Build `make bootstrap` first. From a clean checkout and an explicit target, an agent can manually run CI/CD with zero SpotCI workers. Test the selected trusted revision, build immutable artifacts, deploy, check service health and roll back a failed update to the last healthy release. Print the revision and deployed digests. Use this same command for the initial deployment and emergency fixes. The GitHub-hosted recovery workflow calls it via manual dispatch. Keep normal builds automatic and independent of manual dispatch.
+
 Deliver a working private-repo workflow using `runs-on: [self-hosted, spotci]`. From the GitHub job, open a branded SpotCI page showing queued, booting, running and finished with elapsed times. Show the dog mark, a clear result and a link back to GitHub.
 
 Build the minimum installable GCP stack with Terraform, a Go controller and supervisor, signed webhook admission, durable demand, reconciliation and single-use JIT workers. Start at zero, cap at one. Keep cloud SDK calls behind the operations actually needed. Protect the page with Google identity. Render real events from the same API consumed by CLI and MCP job lookup.
