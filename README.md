@@ -50,7 +50,7 @@ make bootstrap PROJECT=my-ci-project REGION=us-central1 ZONE=us-central1-a \
   VIEWER_MEMBER=user:operator@example.com
 ```
 
-The bootstrap tests the revision, builds a digest-pinned service image and immutable runner image, applies Terraform, checks Cloud Run readiness and saves a release manifest in the project state bucket. The first IAP configuration in a project outside a Google Cloud organization may require initial OAuth setup through Cloud Console. Enable IAP on the console service and grant the intended user access. Use the printed console URL for job lookup.
+The bootstrap tests the revision, builds a digest-pinned service image and immutable runner image, applies Terraform, checks Cloud Run readiness and saves a release manifest in the project state bucket. The first IAP configuration in a project outside a Google Cloud organization may require initial OAuth setup through Cloud Console. Use `IAP_INITIAL_SETUP=1` on the first bootstrap to deploy the IAM-private console, then enable IAP through Cloud Console and rerun bootstrap normally. Create a project-owned Google Web OAuth client, configure the IAP redirect URI `https://iap.googleapis.com/v1/oauth/clientIds/CLIENT_ID:handleRedirect`, and add `http://127.0.0.1:8765/callback` for local operator login. Configure IAP with the client ID and secret through [Google's custom OAuth client setup](https://cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run). Keep the client secret in a protected local file and IAP configuration. Use the printed console URL for job lookup.
 
 Run a workflow with the label:
 
@@ -65,11 +65,12 @@ jobs:
 Set `SPOTCI_URL` to the authenticated console origin. Use `make build` to compile the CLI. The job detail URL is `/jobs/<GitHub job ID>`.
 
 ```sh
+bin/spotci auth login --client-id-file /path/to/web-client.json
 bin/spotci jobs get 123456 --json
 bin/spotci mcp serve --stdio
 ```
 
-The CLI accepts an IAP-compatible short-lived identity token in `SPOTCI_ID_TOKEN`; programmatic Google IAP access may require configuring an allowlisted OAuth client. See [Google IAP programmatic authentication](https://cloud.google.com/iap/docs/authentication-howto).
+The CLI and local MCP server automatically refresh the saved operator identity credential. Login requests only `openid` and `email` scopes. The credential is owner-only and remains local. See [job lookup and operator authentication](docs/job-lookup.md). Automated CI uses GitHub App installation tokens and workload identity federation independently of operator login.
 
 Keep the runner pool at zero when idle. The foundation retains the state and build buckets, registry, database, secrets and identities. Set a project-scoped billing budget and verify quota and idle costs before provisioning. Review the Terraform plan and the printed target before each deployment.
 

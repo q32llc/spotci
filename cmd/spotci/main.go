@@ -19,17 +19,19 @@ import (
 const usage = `SpotCI job lookup
 
 Usage:
+  spotci auth login --client-id-file PATH [--auth-file PATH] [--url URL]
   spotci jobs get <GitHub job ID> [--json] [--url URL] [--account EMAIL]
   spotci mcp serve --stdio [--url URL] [--account EMAIL]
 
-SPOTCI_URL sets the installation origin. Use the selected gcloud identity
-or supply a short-lived IAP-compatible token in SPOTCI_ID_TOKEN.
+SPOTCI_URL sets the installation origin. Sign in once with spotci auth login.
+SPOTCI_AUTH_FILE selects the local credentials. SPOTCI_ID_TOKEN overrides
+the stored identity for one command. Without stored credentials, use gcloud.
 SPOTCI_GCLOUD selects the gcloud executable, e.g. gcloud-erik.
 `
 
 type config struct {
-	url, account string
-	json, stdio  bool
+	url, account, authFile string
+	json, stdio            bool
 }
 
 func main() {
@@ -46,6 +48,9 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	}
 	if len(args) < 2 {
 		return errors.New(usage)
+	}
+	if args[0] == "auth" && args[1] == "login" {
+		return login(args[2:], os.Stderr)
 	}
 	job := args[0] == "jobs" && (args[1] == "get" || args[1] == "explain")
 	mcp := args[0] == "mcp" && args[1] == "serve"
@@ -70,6 +75,7 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	flags.SetOutput(io.Discard)
 	flags.StringVar(&cfg.url, "url", os.Getenv("SPOTCI_URL"), "installation URL")
 	flags.StringVar(&cfg.account, "account", os.Getenv("SPOTCI_ACCOUNT"), "gcloud identity")
+	flags.StringVar(&cfg.authFile, "auth-file", os.Getenv("SPOTCI_AUTH_FILE"), "local operator credentials")
 	flags.BoolVar(&cfg.json, "json", false, "JSON output")
 	flags.BoolVar(&cfg.stdio, "stdio", false, "stdio MCP")
 	if err := flags.Parse(rest); err != nil {
@@ -112,6 +118,27 @@ func (c config) token(ctx context.Context) (string, error) {
 	if token := strings.TrimSpace(os.Getenv("SPOTCI_ID_TOKEN")); token != "" {
 		return token, nil
 	}
+	path := c.authFile
+	if path == "" {
+		var err error
+		path, err = defaultAuthFile()
+		if err != nil {
+			return "", err
+		}
+	}
+	creds, err := readCredential(path)
+	if err == nil {
+		if creds.InstallationURL != "" && creds.InstallationURL != strings.TrimRight(c.url, "/") {
+			return "", errors.New("saved operator credentials belong to a different SpotCI installation; choose the correct auth file")
+		}
+		if c.account != "" && !strings.EqualFold(c.account, creds.Email) {
+			return "", errors.New("saved operator identity differs from the selected account; run spotci auth login or use the correct auth file")
+		}
+		return refreshOperator(ctx, path, creds)
+	}
+	if !errors.Is(err, os.ErrNotExist) || c.authFile != "" {
+		return "", fmt.Errorf("operator credentials unavailable: %w", err)
+	}
 	gcloud := os.Getenv("SPOTCI_GCLOUD")
 	if gcloud == "" {
 		gcloud = "gcloud"
@@ -122,7 +149,7 @@ func (c config) token(ctx context.Context) (string, error) {
 	}
 	out, err := exec.CommandContext(ctx, gcloud, args...).Output()
 	if err != nil {
-		return "", errors.New("Google identity unavailable; sign in with gcloud or supply an IAP-compatible SPOTCI_ID_TOKEN")
+		return "", errors.New("Google identity unavailable; run spotci auth login, sign in with gcloud, or supply an IAP-compatible SPOTCI_ID_TOKEN")
 	}
 	return strings.TrimSpace(string(out)), nil
 }
