@@ -345,7 +345,7 @@ def confirm_timelines(alpha, beta, docker):
 
 
 def marker(job_id, expected):
-    log = gh("run", "view", "--job", str(job_id), "--log", "-R", repo)
+    log = gh("api", f"repos/{repo}/actions/jobs/{job_id}/logs")
     assert re.search(r"(?:^|[\t ])" + re.escape(expected) + r"\s*$", log, re.MULTILINE), f"Missing execution evidence marker {expected}"
 
 
