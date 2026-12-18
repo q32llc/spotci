@@ -36,7 +36,7 @@ Usage:
 SPOTCI_URL sets the installation origin. Sign in once with spotci auth login.
 SPOTCI_AUTH_FILE selects the local credentials. SPOTCI_ID_TOKEN overrides
 the stored identity for one command. Without stored credentials, use gcloud.
-SPOTCI_GCLOUD selects the gcloud executable, e.g. gcloud-erik.
+SPOTCI_GCLOUD selects the gcloud executable.
 `
 
 type config struct {
