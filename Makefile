@@ -31,7 +31,7 @@ test-release:
 
 # Provide publisher-owned artifact references and an independently secured signing key.
 release:
-	python3 scripts/release.py pack --output "$(RELEASE_OUTPUT)" --version "$(VERSION)" --revision "$(or $(REVISION),HEAD)" --service-image "$(SERVICE_IMAGE)" --runner-image "$(RUNNER_IMAGE)" --runner-image-id "$(RUNNER_IMAGE_ID)" --signing-key "$(SIGNING_KEY)"
+	python3 scripts/release.py pack --output "$(RELEASE_OUTPUT)" --version "$(VERSION)" --revision "$(or $(REVISION),HEAD)" --service-image "$(SERVICE_IMAGE)" --runner-image "$(RUNNER_IMAGE)" --runner-image-id "$(RUNNER_IMAGE_ID)" --signing-key "$(SIGNING_KEY)" $(if $(CONTAINER_HOST_IMAGE),--container-host-image "$(CONTAINER_HOST_IMAGE)") $(if $(CONTAINER_HOST_IMAGE_ID),--container-host-image-id "$(CONTAINER_HOST_IMAGE_ID)")
 
 .PHONY: demo-install
 demo-install: test-release
@@ -54,4 +54,4 @@ demo-regions:
 
 .PHONY: demo-executors
 demo-executors:
-	./scripts/demo-executors.sh
+	./scripts/demo-executors-github.sh

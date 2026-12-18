@@ -50,6 +50,9 @@ load_runtime_settings() {
           prewarm_budget_micros:$env.SPOTCI_PREWARM_BUDGET_MICROS,
           prewarm_minutes:$env.SPOTCI_PREWARM_MINUTES,
           size_rates:($env.SPOTCI_SIZE_RATES // "{}" | fromjson),
+          container_config:($env.SPOTCI_CONTAINER_CONFIG // "{}"),
+          container_host_image:(res("google_compute_instance_template";"container_host").disk[0].source_image // ""),
+          container_host_image_id:($env.SPOTCI_CONTAINER_HOST_IMAGE_ID // ""),
           enable_remote_mcp:($mcp != {})
         }
       end' <<< "$legacy")
@@ -87,12 +90,16 @@ inherit_runtime_settings() {
   inherit_runtime_setting SPOTCI_PREWARM_BUDGET_MICROS prewarm_budget_micros
   inherit_runtime_setting SPOTCI_PREWARM_MINUTES prewarm_minutes
   inherit_runtime_setting SPOTCI_SIZE_RATES size_rates
+  inherit_runtime_setting SPOTCI_CONTAINER_CONFIG container_config
+  inherit_runtime_setting SPOTCI_CONTAINER_HOST_IMAGE container_host_image
+  inherit_runtime_setting SPOTCI_CONTAINER_HOST_IMAGE_ID container_host_image_id
   inherit_runtime_setting ENABLE_REMOTE_MCP enable_remote_mcp
 }
 
 # Keep option handling identical for install, upgrade, rollback, and destroy.
 append_runtime_options() {
   local size_rates=${SPOTCI_SIZE_RATES:-'{}'}
+  local container_config=${SPOTCI_CONTAINER_CONFIG:-'{}'}
   runtime_args+=(
     -var="operator_member=${OPERATOR_MEMBER:-}"
     -var="additional_operator_members=${ADDITIONAL_OPERATOR_MEMBERS:-[]}"
@@ -106,6 +113,9 @@ append_runtime_options() {
     -var="prewarm_budget_micros=${SPOTCI_PREWARM_BUDGET_MICROS:-0}"
     -var="prewarm_minutes=${SPOTCI_PREWARM_MINUTES:-5}"
     -var="size_rates=$size_rates"
+    -var="container_config=$container_config"
+    -var="container_host_image=${SPOTCI_CONTAINER_HOST_IMAGE:-}"
+    -var="container_host_image_id=${SPOTCI_CONTAINER_HOST_IMAGE_ID:-}"
   )
 }
 
@@ -120,6 +130,6 @@ build_runtime_args() {
 restore_runtime_settings() {
   # Called only in the rollback subshell. Explicit current-attempt overrides
   # must not replace the configuration of the previous healthy deployment.
-  unset ZONE SECONDARY_REGION SECONDARY_ZONE PRIMARY_REGION_LIMIT SECONDARY_REGION_LIMIT GITHUB_ORG GITHUB_REPOSITORY GITHUB_APP_ID GITHUB_INSTALLATION_ID     GITHUB_RUNNER_GROUP_ID VIEWER_MEMBER OPERATOR_MEMBER ADDITIONAL_OPERATOR_MEMBERS     ADDITIONAL_VIEWER_MEMBERS MAX_CAPACITY MACHINE_TYPE SPOTCI_PREWARM_BUDGET_MICROS     SPOTCI_PREWARM_MINUTES SPOTCI_SIZE_RATES ENABLE_REMOTE_MCP
+  unset ZONE SECONDARY_REGION SECONDARY_ZONE PRIMARY_REGION_LIMIT SECONDARY_REGION_LIMIT GITHUB_ORG GITHUB_REPOSITORY GITHUB_APP_ID GITHUB_INSTALLATION_ID     GITHUB_RUNNER_GROUP_ID VIEWER_MEMBER OPERATOR_MEMBER ADDITIONAL_OPERATOR_MEMBERS     ADDITIONAL_VIEWER_MEMBERS MAX_CAPACITY MACHINE_TYPE SPOTCI_PREWARM_BUDGET_MICROS     SPOTCI_PREWARM_MINUTES SPOTCI_SIZE_RATES SPOTCI_CONTAINER_CONFIG SPOTCI_CONTAINER_HOST_IMAGE SPOTCI_CONTAINER_HOST_IMAGE_ID ENABLE_REMOTE_MCP
   inherit_runtime_settings
 }

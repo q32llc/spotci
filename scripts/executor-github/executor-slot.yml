@@ -1,0 +1,61 @@
+name: Reviewed isolated executor slot
+on:
+  workflow_call:
+    inputs:
+      slot:
+        description: Reviewed matrix slot identifier
+        type: string
+        required: true
+permissions: {}
+jobs:
+  slot:
+    name: Isolated ${{ inputs.slot }}
+    runs-on:
+      - self-hosted
+      - "${{ format('spotci-container-demo-{0}-{1}-{2}', inputs.slot, github.run_id, github.run_attempt) }}"
+    timeout-minutes: 12
+    steps:
+      - name: Verify isolated slot and exercise bounded resources
+        shell: bash
+        env:
+          SLOT: ${{ inputs.slot }}
+        run: |
+          set -euo pipefail
+          case "$SLOT" in
+            alpha) other=beta ;;
+            beta) other=alpha ;;
+            *) exit 1 ;;
+          esac
+          [[ $(id -u) == 10001 ]]
+          [[ ! -S /var/run/docker.sock ]]
+          grep -Eq '^CapEff:[[:space:]]+0+$' /proc/self/status
+          grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status
+          if curl --noproxy '*' --silent --max-time 3 --output /dev/null \
+            -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/id; then
+            echo 'Metadata endpoint reachable from slot'
+            exit 1
+          fi
+          [[ ! -e "/work/demo-$other" ]]
+          printf '%s\n' "$SLOT" > "/work/demo-$SLOT"
+          printf 'SPOTCI_%s_%s %s\n' SLOT ACTIVE "$SLOT"
+          python3 - <<'PY'
+          import os
+          import time
+          from pathlib import Path
+
+          slot = os.environ["SLOT"]
+          other = "beta" if slot == "alpha" else "alpha"
+          # Distinct bounded workloads remain alive for independent measurement.
+          memory = bytearray((24 if slot == "alpha" else 48) * 1024 * 1024)
+          for offset in range(0, len(memory), 4096):
+              memory[offset] = 1
+          end = time.monotonic() + (360 if slot == "alpha" else 180)
+          while time.monotonic() < end:
+              cpu_end = time.process_time() + (0.05 if slot == "alpha" else 0.10)
+              while time.process_time() < cpu_end:
+                  pass
+              assert Path(f"/work/demo-{slot}").read_text().strip() == slot
+              assert not Path(f"/work/demo-{other}").exists()
+              time.sleep(1)
+          PY
+          printf 'SPOTCI_%s_%s %s\n' ISOLATED_SLOT OK "$SLOT"

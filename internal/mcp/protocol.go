@@ -73,6 +73,15 @@ func jobSchema() map[string]any {
 	fields["cancel_requested"] = schema("boolean")
 	fields["sizing"] = sizingSchema()
 	fields["placement"] = placementSchema()
+	execution := map[string]any{}
+	for _, key := range []string{"mode", "reason", "route_label", "slot_id", "host_id", "outcome", "cost_assumption"} {
+		execution[key] = schema("string")
+	}
+	for _, key := range []string{"generation", "cpu_limit_millis", "memory_limit_mib", "cpu_time_millis", "peak_memory_mib", "duration_millis", "estimated_cost_micros"} {
+		execution[key] = schema("integer")
+	}
+	execution["measurements_complete"] = schema("boolean")
+	fields["execution"] = objectSchema(execution)
 	fields["recovery"] = map[string]any{"type": "object", "properties": map[string]any{"status": schema("string"), "message": schema("string"), "observed_at": schema("string"), "retry_attempt": schema("integer"), "rerun_job_ids": arrayOf("integer")}}
 	return map[string]any{"type": "object", "properties": fields}
 }
@@ -117,7 +126,7 @@ func outputSchema(name string) map[string]any {
 		fields["configured_sizes"] = map[string]any{"type": "array", "items": sizingSizeSchema()}
 		fields["locations"] = map[string]any{"type": "array", "items": objectSchema(map[string]any{"location": schema("string"), "limit": schema("integer"), "worker_count": schema("integer"), "pending": schema("integer"), "available": schema("boolean"), "reason": schema("string"), "observed_at": schema("string")})}
 		add("boolean", "paused")
-		add("integer", "limit", "running", "queued", "worker_count", "version", "base_limit", "hard_limit")
+		add("integer", "limit", "running", "queued", "worker_count", "version", "base_limit", "hard_limit", "container_slots", "container_slot_limit")
 	case "explain_job":
 		add("string", "reason", "message", "next_step", "console_url")
 		fields["job"] = jobSchema()

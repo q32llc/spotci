@@ -59,7 +59,8 @@ esac
                     "GITHUB_INSTALLATION_ID", "GITHUB_RUNNER_GROUP_ID", "VIEWER_MEMBER",
                     "OPERATOR_MEMBER", "ADDITIONAL_OPERATOR_MEMBERS", "ADDITIONAL_VIEWER_MEMBERS",
                     "MAX_CAPACITY", "MACHINE_TYPE", "SECONDARY_REGION", "SECONDARY_ZONE", "PRIMARY_REGION_LIMIT", "SECONDARY_REGION_LIMIT", "SPOTCI_PREWARM_BUDGET_MICROS",
-                    "SPOTCI_PREWARM_MINUTES", "SPOTCI_SIZE_RATES", "ENABLE_REMOTE_MCP"):
+                    "SPOTCI_PREWARM_MINUTES", "SPOTCI_SIZE_RATES", "ENABLE_REMOTE_MCP",
+                    "SPOTCI_CONTAINER_CONFIG", "SPOTCI_CONTAINER_HOST_IMAGE", "SPOTCI_CONTAINER_HOST_IMAGE_ID"):
             self.env.pop(key, None)
 
     def executable(self, name, body):
@@ -130,6 +131,37 @@ esac
         self.assertIn("Drain all worker groups",result.stderr)
         self.assertIn("describe spotci-workers-secondary-e2-standard-2 --region=us-east1",self.log.read_text())
         self.assertNotIn("plan -destroy",self.log.read_text())
+
+    def test_container_settings_restore_and_teardown_custom_pool(self):
+        host = "https://www.googleapis.com/compute/v1/projects/fixture-project/global/images/container-host"
+        config = {"enabled": True, "managed_pool": {"name": "fixture-container-executor"}}
+        self.settings.update(container_config=json.dumps(config), container_host_image=host,
+                             container_host_image_id="55", prewarm_budget_micros=0)
+        self.output.write_text(json.dumps({"installation_settings": {"value": self.settings}}))
+        result = subprocess.run(["bash", "-ec", """
+set -u
+source scripts/runtime-settings.sh
+load_runtime_settings
+SPOTCI_CONTAINER_HOST_IMAGE=override
+restore_runtime_settings
+build_runtime_args
+printf '%s\n' "${runtime_args[@]}"
+"""], cwd=ROOT, env=self.env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-var=container_config=" + json.dumps(config), result.stdout)
+        self.assertIn("-var=container_host_image=" + host, result.stdout)
+        self.assertIn("-var=container_host_image_id=55", result.stdout)
+        script = self.cloud.read_text().replace("spotci-workers-e2-highcpu-2", "fixture-container-executor")
+        self.cloud.write_text(script)
+        manifest = self.base / "manifest.json"
+        manifest.write_text("{}")
+        result = subprocess.run(["bash", "scripts/teardown.sh", "archive"], cwd=ROOT,
+                                env=dict(self.env, VERIFIED_RELEASE_MANIFEST=str(manifest)),
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Drain all worker groups", result.stderr)
+        self.assertIn("describe fixture-container-executor", self.log.read_text())
+        self.assertNotIn("plan -destroy", self.log.read_text())
 
     def test_mismatched_saved_project_rejected(self):
         self.settings["project"] = "different-project"

@@ -49,7 +49,7 @@ spotci operations get INTENT_ID --profile dev
 spotci audit list --profile dev
 ```
 
-Keep the same retry key after an uncertain response. An agent can use the equivalent `scale_pool` preview and `commit_operation` tools. Other preview tools are `pause_pool`, `resume_pool`, `drain_runner` (specify the worker generation), and `cancel_run` (specify the entire workflow run ID). Review and explicitly confirm each proposed action.
+Keep the same retry key after an uncertain response. An agent can use the equivalent `scale_pool` preview and `commit_operation` tools. Other preview tools are `pause_pool`, `resume_pool`, `drain_runner` (specify the worker generation), `stop_slot` (specify the exact shared container slot ID and generation), and `cancel_run` (specify the entire workflow run ID). Review and explicitly confirm each proposed action.
 
 ## Inspect automatic worker sizing
 

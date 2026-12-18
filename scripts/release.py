@@ -42,6 +42,14 @@ def validate(manifest):
         raise ValueError('Service image must be pinned by digest')
     if not re.fullmatch(RUNNER_PATTERN, manifest['runner_image']) or not re.fullmatch(r'[0-9]+', manifest['runner_image_id']):
         raise ValueError('Runner image must have an immutable numeric identity')
+    host_image = manifest.get('container_host_image')
+    host_id = manifest.get('container_host_image_id')
+    if 'container_host_image' in manifest or 'container_host_image_id' in manifest:
+        if (not isinstance(host_image, str) or not isinstance(host_id, str)
+                or not re.fullmatch(RUNNER_PATTERN, host_image)
+                or not re.fullmatch(r'[0-9]+', host_id)
+                or host_image == manifest['runner_image'] or host_id == manifest['runner_image_id']):
+            raise ValueError('Container host requires a distinct immutable image and numeric identity')
     if not re.fullmatch(r'[a-f0-9]{64}', manifest['archive_sha256']):
         raise ValueError('Invalid archive digest')
 
@@ -92,6 +100,14 @@ def package(args):
             target = payload / 'docs' / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source / 'docs' / name, target)
+        if (source / 'docs' / 'executors.md').is_file():
+            shutil.copy2(source / 'docs' / 'executors.md', payload / 'docs' / 'executors.md')
+        for name in ('executor-slot.yml', 'executor-demo.yml'):
+            template = source / 'scripts' / 'executor-github' / name
+            if template.is_file():
+                target = payload / 'scripts' / 'executor-github' / name
+                target.parent.mkdir(exist_ok=True)
+                shutil.copy2(template, target)
         lookup = payload / 'docs' / 'job-lookup.md'
         lookup.write_text(lookup.read_text().replace('Build the local CLI from this checkout.', 'Copy the executable matching your operating system and architecture from the release bin directory to bin/spotci.').replace('go build -o bin/spotci ./cmd/spotci\n', ''))
         (payload / 'bin').mkdir()
@@ -105,6 +121,9 @@ def package(args):
     manifest = {'schema': 1, 'version': args.version, 'revision': revision, 'service_image': args.service_image,
                 'runner_image': args.runner_image, 'runner_image_id': args.runner_image_id,
                 'archive_sha256': digest(destination / ARCHIVE)}
+    if getattr(args, 'container_host_image', None) is not None or getattr(args, 'container_host_image_id', None) is not None:
+        manifest.update(container_host_image=getattr(args, 'container_host_image', None),
+                        container_host_image_id=getattr(args, 'container_host_image_id', None))
     validate(manifest)
     (destination / MANIFEST).write_text(json.dumps(manifest, sort_keys=True, indent=2) + '\n')
     run('openssl', 'pkeyutl', '-sign', '-rawin', '-inkey', args.signing_key, '-in', str(destination / MANIFEST), '-out', str(destination / SIGNATURE))
@@ -170,6 +189,8 @@ def main():
     for argument in ('output', 'version', 'service-image', 'runner-image', 'runner-image-id', 'signing-key'):
         pack.add_argument('--' + argument, required=True)
     pack.add_argument('--revision', default='HEAD')
+    pack.add_argument('--container-host-image')
+    pack.add_argument('--container-host-image-id')
     for command in ('verify', 'extract', 'install', 'upgrade', 'rollback', 'uninstall'):
         sub = commands.add_parser(command)
         for argument in ('bundle', 'public-key', 'fingerprint'):

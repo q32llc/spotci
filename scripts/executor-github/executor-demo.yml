@@ -1,0 +1,59 @@
+name: Disposable and isolated container executors
+run-name: Executors (${{ inputs.request_id }})
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Demo correlation identifier
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: spotci-executor-demo
+  cancel-in-progress: false
+jobs:
+  shared:
+    if: github.ref == 'refs/heads/main'
+    name: Slot ${{ matrix.slot }}
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        slot: [alpha, beta]
+    uses: __SPOTCI_REPOSITORY__/.github/workflows/executor-slot.yml@__SPOTCI_REUSABLE_SHA__
+    with:
+      slot: ${{ matrix.slot }}
+  docker:
+    if: always() && github.ref == 'refs/heads/main'
+    needs: shared
+    name: Rootless Docker on disposable VM
+    runs-on: [self-hosted, spotci]
+    timeout-minutes: 10
+    steps:
+      - name: Build and run a Docker image without privileged access
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker info --format '{{json .SecurityOptions}}' | grep -F 'name=rootless' >/dev/null
+          [[ ! -S /var/run/docker.sock ]]
+          if curl --noproxy '*' --silent --max-time 3 --output /dev/null \
+            -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/id; then
+            echo 'Metadata endpoint reachable from job account'
+            exit 1
+          fi
+          docker pull alpine:3.22
+          base=$(docker image inspect --format '{{index .RepoDigests 0}}' alpine:3.22)
+          [[ "$base" =~ @sha256:[a-f0-9]{64}$ ]]
+          tag="spotci-executor-fixture:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true' EXIT
+          docker build --no-cache --build-arg "BASE=$base" -t "$tag" - <<'DOCKER'
+          ARG BASE
+          FROM ${BASE}
+          RUN if wget -q -T 2 -O /dev/null --header='Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/id; then exit 42; fi
+          RUN printf 'verified' > /result
+          CMD ["cat", "/result"]
+          DOCKER
+          [[ $(docker run --rm "$tag") == verified ]]
+          docker run --rm --network=host --user=12345 "$tag" sh -c \
+            "if wget -q -T 2 -O /dev/null --header='Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/id; then exit 42; fi"
+          printf '%s_%s_%s\n' SPOTCI ROOTLESS_BUILD OK

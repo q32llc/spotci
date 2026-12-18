@@ -112,11 +112,12 @@ def release_args(command, bundle, destination):
     return args
 
 
-PRESERVED_OPTIONS = ('ZONE', 'GITHUB_ORG', 'GITHUB_REPOSITORY', 'GITHUB_APP_ID',
+PRESERVED_OPTIONS = ('ZONE', 'SECONDARY_REGION', 'SECONDARY_ZONE', 'PRIMARY_REGION_LIMIT', 'SECONDARY_REGION_LIMIT', 'GITHUB_ORG', 'GITHUB_REPOSITORY', 'GITHUB_APP_ID',
                      'GITHUB_INSTALLATION_ID', 'GITHUB_RUNNER_GROUP_ID', 'VIEWER_MEMBER',
                      'OPERATOR_MEMBER', 'ADDITIONAL_OPERATOR_MEMBERS', 'ADDITIONAL_VIEWER_MEMBERS',
                      'MAX_CAPACITY', 'MACHINE_TYPE', 'SPOTCI_PREWARM_BUDGET_MICROS',
-                     'SPOTCI_PREWARM_MINUTES', 'SPOTCI_SIZE_RATES', 'ENABLE_REMOTE_MCP')
+                     'SPOTCI_PREWARM_MINUTES', 'SPOTCI_SIZE_RATES', 'ENABLE_REMOTE_MCP',
+                     'SPOTCI_CONTAINER_CONFIG', 'SPOTCI_CONTAINER_HOST_IMAGE', 'SPOTCI_CONTAINER_HOST_IMAGE_ID')
 
 
 def apply(command, bundle, workspace, *, foundation=False, retention=None, preserve=False):
@@ -175,12 +176,14 @@ def success(rid):
 
 def worker_groups():
     groups = json.loads(cloud('compute', 'instance-groups', 'managed', 'list', '--format=json').stdout)
+    config = json.loads(ENV.get('SPOTCI_CONTAINER_CONFIG') or '{}')
+    configured = (config.get('managed_pool') or {}).get('name')
     return [group for group in groups
-            if group['name'] == 'spotci-workers' or group['name'].startswith('spotci-workers-')]
+            if group['name'] in ('spotci-workers', configured) or group['name'].startswith('spotci-workers-')]
 
 
 def worker_disks():
-    return json.loads(cloud('compute', 'disks', 'list', '--filter=name~^spotci-worker-', '--format=json').stdout)
+    return json.loads(cloud('compute', 'disks', 'list', '--filter=name~^spotci-(worker|container-host)-', '--format=json').stdout)
 
 
 def clean_workers(require_groups=False):

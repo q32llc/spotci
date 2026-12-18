@@ -89,3 +89,9 @@ Use `--source api --url https://YOUR-CONSOLE` to collect through the authenticat
 The default installation uses a single region. To enable a second one, set `SECONDARY_REGION` and `SECONDARY_ZONE` in the installation environment. Set `PRIMARY_REGION_LIMIT` and `SECONDARY_REGION_LIMIT` if either region needs a lower worker limit than the installation's `MAX_CAPACITY`. All configured regions share that aggregate capacity limit. Regional settings are retained across verified upgrades and rollback.
 
 Existing workflows can keep `runs-on: [self-hosted, spotci]`. To restrict a job to a logical location, add `spotci-region-primary` or `spotci-region-secondary`. The console and CLI show both the requested and actual location, including failover evidence. A restricted job waits if its permitted location is unavailable.
+
+### Optional shared container executor
+
+Use a release whose signed manifest includes both `container_host_image` and its immutable `container_host_image_id`. The release publisher can supply these when packaging with `--container-host-image` and `--container-host-image-id` or by staging a build manifest containing the verified pair. The image must be distinct from the disposable VM runner image. Installation checks the pinned numeric identity.
+
+Set `SPOTCI_CONTAINER_CONFIG` to the reviewed configuration described in [job executors](docs/executors.md), including the selected private repository, restricted runner group, exact approved reusable workflow and caller revision. Optional shared executor settings are retained across upgrade, rollback and uninstall; managed host groups and disks participate in the idle teardown check. By default, shared container execution is disabled.

@@ -19,10 +19,20 @@ runner_image=$(jq -er .runner_image "$RELEASE_MANIFEST")
 runner_name=${runner_image##*/}
 runner_id=$("$GCLOUD" compute images describe "$runner_name" --project="$PROJECT" --format='value(id)')
 [[ "$runner_id" =~ ^[0-9]+$ ]]
+host_image=$(jq -r '.container_host_image // empty' "$RELEASE_MANIFEST")
+host_id=$(jq -r '.container_host_image_id // empty' "$RELEASE_MANIFEST")
+host_args=()
+if [[ -n "$host_image" || -n "$host_id" ]]; then
+    [[ "$host_image" == "https://www.googleapis.com/compute/v1/projects/$PROJECT/global/images/spotci-container-host-"* ]]
+    [[ "$host_id" =~ ^[0-9]+$ && "$host_id" != "$runner_id" ]]
+    host_name=${host_image##*/}
+    [[ $("$GCLOUD" compute images describe "$host_name" --project="$PROJECT" --format='value(id)') == "$host_id" ]]
+    host_args=(--container-host-image "$host_image" --container-host-image-id "$host_id")
+fi
 repo=spotci-releases
 published_tag="$REGION-docker.pkg.dev/$PROJECT/$repo/service:$VERSION"
 published_image="${published_tag%:*}@${source_image##*@}"
-python3 scripts/release.py pack --output "$RELEASE_OUTPUT" --version "$VERSION" --revision "$revision" --service-image "$published_image" --runner-image "$runner_image" --runner-image-id "$runner_id" --signing-key "$SIGNING_KEY"
+python3 scripts/release.py pack --output "$RELEASE_OUTPUT" --version "$VERSION" --revision "$revision" --service-image "$published_image" --runner-image "$runner_image" --runner-image-id "$runner_id" --signing-key "$SIGNING_KEY" "${host_args[@]}"
 python3 scripts/release.py verify --bundle "$RELEASE_OUTPUT" --public-key release-key.pem --fingerprint "$(cat release-key.sha256)"
 if ! "$GCLOUD" artifacts repositories describe "$repo" --project="$PROJECT" --location="$REGION" >/dev/null 2>&1; then
     "$GCLOUD" artifacts repositories create "$repo" --project="$PROJECT" --location="$REGION" --repository-format=docker --immutable-tags --description='Signed SpotCI release images'
@@ -50,4 +60,7 @@ published_digest=$("$GCLOUD" artifacts docker images describe "$published_tag" -
 if [[ ${PUBLISH_ARTIFACTS:-0} == 1 ]]; then
     "$GCLOUD" artifacts repositories add-iam-policy-binding "$repo" --project="$PROJECT" --location="$REGION" --member=allUsers --role=roles/artifactregistry.reader >/dev/null
     "$GCLOUD" compute images add-iam-policy-binding "$runner_name" --project="$PROJECT" --member=allUsers --role=roles/compute.imageUser >/dev/null
+    if [[ -n "$host_image" ]]; then
+        "$GCLOUD" compute images add-iam-policy-binding "$host_name" --project="$PROJECT" --member=allUsers --role=roles/compute.imageUser >/dev/null
+    fi
 fi

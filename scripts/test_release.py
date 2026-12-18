@@ -50,6 +50,18 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release.verify(self.bundle, self.pub, release.fingerprint(self.pub))
 
+    def test_optional_container_host_pair_is_distinct_and_immutable(self):
+        manifest = self.sign()
+        host = 'https://www.googleapis.com/compute/v1/projects/release-project/global/images/spotci-container-host-v1'
+        for fields in ({'container_host_image': host},
+                       {'container_host_image_id': '55'},
+                       {'container_host_image': host, 'container_host_image_id': '42'},
+                       {'container_host_image': manifest['runner_image'], 'container_host_image_id': '55'},
+                       {'container_host_image': host, 'container_host_image_id': 'not-numeric'}):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                release.validate(dict(manifest, **fields))
+        release.validate(dict(manifest, container_host_image=host, container_host_image_id='55'))
+
     def test_wrong_manifest_and_unsafe_archive(self):
         manifest = self.sign()
         manifest['runner_image_id'] = '999'

@@ -43,6 +43,7 @@
     "pause_pool",
     "resume_pool",
     "drain_runner",
+    "stop_slot",
     "cancel_run",
     "commit_operation",
     "get_sizing",

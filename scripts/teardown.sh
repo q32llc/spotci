@@ -28,9 +28,10 @@ load_runtime_settings
 [[ "$ZONE" == "$REGION"-* ]] || { echo 'ZONE must be in REGION' >&2; exit 1; }
 
 worker_groups() {
-  local inventory
+  local inventory configured_group
+  configured_group=$(jq -r '.container_config // {} | if .=="" then {} elif type=="string" then fromjson else . end | .managed_pool.name // ""' <<< "$runtime_settings") || return 2
   inventory=$("$GCLOUD" compute instance-groups managed list --project="$PROJECT" --format=json) || return 2
-  jq -er 'if type=="array" then [.[] | select(.name | test("^spotci-workers($|-)"))] else error("invalid group inventory") end' <<< "$inventory"
+  jq -er --arg configured "$configured_group" 'if type=="array" then [.[] | select(.name == $configured or (.name | test("^spotci-workers($|-)")))] else error("invalid group inventory") end' <<< "$inventory"
 }
 idle_workers() {
   local groups descriptors name location target workers disks
@@ -43,7 +44,7 @@ idle_workers() {
     [[ "$target" == 0 ]] || return 1
     if ! jq -e 'type=="array" and length==0' <<< "$workers" >/dev/null; then return 1; fi
   done <<< "$descriptors"
-  disks=$("$GCLOUD" compute disks list --project="$PROJECT" --filter='name~^spotci-worker-' --format=json) || return 2
+  disks=$("$GCLOUD" compute disks list --project="$PROJECT" --filter='name~^spotci-(worker|container-host)-' --format=json) || return 2
   jq -e 'type=="array" and length==0' <<< "$disks" >/dev/null
 }
 # Disable opted-in speculation before the idle gate. Running workers keep
@@ -95,8 +96,8 @@ if ! jq -e 'type=="array" and all(.[]; (.metadata.name | startswith("spotci-") |
   exit 1
 fi
 remaining=$(worker_groups)
-if ! jq -e 'length==0' <<< "$remaining" >/dev/null; then
-  echo 'Unmanaged SpotCI worker groups remain; inspect them before declaring teardown complete.' >&2
+if ! jq -e 'length==0' <<< "$remaining" >/dev/null || ! idle_workers; then
+  echo 'SpotCI worker groups or disks remain; inspect them before declaring teardown complete.' >&2
   exit 1
 fi
 "$TF" -chdir=terraform/foundation init -input=false -reconfigure -backend-config="bucket=$bucket" -backend-config=prefix=foundation
