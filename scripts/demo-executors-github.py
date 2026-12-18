@@ -26,6 +26,7 @@ scale = None
 runner_names = set()
 evidence = {}
 started = time.monotonic()
+resume_run = env.get("DEMO_RESUME_RUN_ID")
 
 
 def interrupted(signum, frame):
@@ -160,8 +161,9 @@ def idle():
     if any(g["target"] or g["members"] for g in inventory):
         return False
     for prefix in ("spotci-worker-", "spotci-container-host-"):
-        if json.loads(cloud("compute", "disks", "list", "--filter=name~^" + prefix, "--format=json")):
-            return False
+        for resource in ("instances", "disks"):
+            if json.loads(cloud("compute", resource, "list", "--filter=name~^" + prefix, "--format=json")):
+                return False
     registered = gh("api", "--paginate", f"orgs/{repo.split('/')[0]}/actions/runners?per_page=100",
                     "--jq", ".runners[].name").splitlines()
     return not runner_names.intersection(registered)
@@ -215,7 +217,7 @@ def assert_group_approval():
 
 
 def preflight():
-    global routes, host_pool, hard_limit
+    global routes, host_pool, hard_limit, reviewed_head, installation_id
     assert config["enabled"] and config["max_slots"] >= 2, "Two opted-in container slots required"
     host_pool = config["managed_pool"]
     assert host_pool and host_pool["name"] != "spotci-workers"
@@ -234,6 +236,7 @@ def preflight():
     assert repo_info["private"], "Only the selected private repository may run the fixture"
     head = gh("api", f"repos/{repo}/git/ref/heads/main", "--jq", ".object.sha")
     assert re.fullmatch(r"[a-f0-9]{40}", head)
+    reviewed_head = head
     for route in routes.values():
         approval = route["approval"]
         assert approval["repository"].lower() == repo.lower()
@@ -245,6 +248,7 @@ def preflight():
     assert_group_approval()
     identity = api("/v1/whoami")
     assert identity["project"] == project and identity["role"] == "operator" and "spotci.write" in identity["scopes"]
+    installation_id = identity["installation_id"]
     fleet = api("/v1/fleet")
     hard_limit = fleet["pool"]["hard_limit"]
     assert hard_limit>=2 and fleet["pool"]["base_limit"]==fleet["pool"]["limit"]==1 and not fleet["pool"]["paused"], "Use the default one-slot test pool with hard cap at least two"
@@ -376,62 +380,127 @@ def cleanup():
         restore_cap()
 
 
-failed = False
-try:
-    print("Checking reviewed private workflow, group restrictions, operator and idle capacity", flush=True)
-    preflight()
-    current_pool=api("/v1/fleet")["pool"]["id"]
-    scale_intent=api("/v1/operations/preview", {"kind":"scale_pool","target":current_pool,
-                                                 "limit":2,"duration_seconds":600})
-    scale_body={"intent_id":scale_intent["id"],"idempotency_key":request_id+"-scale", "confirm":True}
-    scale=poll(lambda:api("/v1/operations/commit",scale_body),"Temporary logical cap unavailable",45,interval=2)
-    assert scale["status"]=="succeeded" and api("/v1/fleet")["pool"]["limit"]==2
-    save(scale=scale)
-    dispatched = True
-    gh("workflow", "run", workflow, "-R", repo, "--ref", "main", "-f", f"request_id={request_id}")
-    run_id = poll(find_run, "Dispatched executor workflow not found", 180)
-    assert run_state()["run_attempt"] == 1
-    print("Waiting for both matrix jobs to enter distinct isolated slots on the same host", flush=True)
-    target, neighbor, shared_inventory = poll(both_running, "Concurrent approved container slots not observed", 600)
-    save(run_id=run_id, target=target, neighbor=neighbor, shared_inventory=shared_inventory)
-    # Allow a live usage sample before the operator interrupts the exact slot.
-    time.sleep(15)
-    found = matrix_jobs()
-    assert all(found.get(slot, {}).get("status") == "in_progress" for slot in ("alpha", "beta"))
-    stop = stop_one(target)
-    assert matrix_jobs()["beta"]["status"] == "in_progress", "Neighbor did not continue after slot stop"
+def checked_run():
+    current = run_state()
+    assert current["id"] == run_id and current["run_attempt"] == 1, "Unexpected or revived GitHub run"
+    assert current["repository"]["full_name"].lower() == repo.lower()
+    assert current["head_sha"] == reviewed_head and current["head_branch"] == "main"
+    assert current["event"] == "workflow_dispatch"
+    assert current["display_title"] == f"Executors ({request_id})", "GitHub dispatch identity differs"
+    return current
 
-    print("Waiting for the stopped job, successful neighbor and subsequent Docker build", flush=True)
-    def finished_run():
-        current = run_state()
-        assert current["run_attempt"] == 1, "An intentionally stopped slot revived"
-        return current if current["status"] == "completed" else None
 
-    final_run = poll(finished_run, "Fixture workflow did not complete", 1200, interval=10)
+def validate_running_evidence(target, neighbor, inventory):
+    # Correlate the original simultaneous slot observation with the same
+    # reviewed workflow, exact jobs and provider host. Resume cannot recreate
+    # this historical observation from terminal jobs alone.
+    for slot, job in (("alpha", target), ("beta", neighbor)):
+        execution = job["execution"]
+        approval = routes[slot]["approval"]
+        assert job["status"] == "in_progress" and job["attempt"] == 1 and job["run_id"] == run_id
+        assert job["installation_id"] == installation_id and job["repository"].lower() == repo.lower()
+        assert job["sha"] == reviewed_head and job["name"] == approval["job"]
+        assert {"queued", "running"} <= {e["kind"] for e in job["events"]}
+        assert execution["mode"] == "container" and execution["route_label"] == f"{routes[slot]['route_prefix']}-{run_id}-1"
+        assert execution["cpu_limit_millis"] == approval["limits"]["cpu_millis"]
+        assert execution["memory_limit_mib"] == approval["limits"]["memory_mib"]
+        assert execution["slot_id"] and execution["generation"] == job["generation"]
+        assert execution["host_id"] == job["instance_id"]
+    a, b = target["execution"], neighbor["execution"]
+    assert target["id"] != neighbor["id"] and target["runner_name"] != neighbor["runner_name"]
+    assert a["host_id"] == b["host_id"] and a["slot_id"] != b["slot_id"] and a["generation"] != b["generation"]
+    hosts = [g for g in inventory if g["name"] == host_pool["name"]]
+    assert len(hosts) == 1
+    host = hosts[0]
+    assert host["region"] == host_pool["region"] and host["target"] == 1 and len(host["members"]) == 1
+    member = host["members"][0]
+    assert str(member["id"]) == a["host_id"] and member["instanceStatus"] == "RUNNING"
+    assert all(g["target"] == 0 and not g["members"] for g in inventory if g is not host)
+
+
+def validate_stop(target, terminal):
+    preview, commit, replay = (evidence[key] for key in ("stop_preview", "stop_commit", "stop_replay"))
+    execution = target["execution"]
+    for operation in (preview, commit, replay, terminal):
+        assert operation["id"] == preview["id"] and operation["kind"] == "stop_slot"
+        assert operation["target"] == execution["slot_id"] and operation["generation"] == execution["generation"]
+        assert operation["affected_jobs"] == [target["id"]]
+        assert operation["project"] == project and operation["installation_id"] == installation_id
+        assert operation["actor"] == preview["actor"] and operation["created_at"] == preview["created_at"]
+    assert preview["status"] == "previewed"
+    assert commit["status"] in ("pending", "committed", "succeeded")
+    assert replay["status"] in ("pending", "committed", "succeeded")
+    assert terminal["status"] == "succeeded"
+
+
+def validate_scale():
+    recorded = evidence["scale"]
+    observed = api("/v1/operations/" + recorded["id"])
+    for op in (recorded, observed):
+        assert op["id"] == recorded["id"] and op["kind"] == "scale_pool"
+        assert op["project"] == project and op["installation_id"] == installation_id
+        assert op["target"] == api("/v1/fleet")["pool"]["id"] and op["limit"] == 2
+        assert op["status"] == "succeeded" and op["duration_seconds"] == 600
+
+
+def finalized_jobs(target, neighbor):
+    final_run = checked_run()
+    assert final_run["status"] == "completed" and final_run["conclusion"] not in (None, "", "success")
     found = matrix_jobs()
     assert set(found) == {"alpha", "beta"}
-    docker = next(job for job in jobs() if job["name"] == "Rootless Docker on disposable VM")
-    assert found["alpha"]["conclusion"] != "success" and found["beta"]["conclusion"] == docker["conclusion"] == "success"
-    assert final_run["conclusion"] != "success", "Fixture stop should be visible in GitHub outcome"
+    docker_jobs = [job for job in jobs() if job["name"] == "Rootless Docker on disposable VM"]
+    assert len(docker_jobs) == 1
+    docker = docker_jobs[0]
+    for slot, previous in (("alpha", target), ("beta", neighbor)):
+        job = found[slot]
+        assert job["id"] == previous["id"] and job["runner_name"] == previous["runner_name"]
+        assert job["runner_id"] == previous["runner_id"] and job["status"] == "completed"
+    assert docker["status"] == "completed" and found["alpha"]["conclusion"] not in ("", None, "success")
+    assert found["beta"]["conclusion"] == docker["conclusion"] == "success"
+    return final_run, found, docker
+
+
+def finalize(target, neighbor, inventory):
+    validate_running_evidence(target, neighbor, inventory)
+    final_run, found, docker = finalized_jobs(target, neighbor)
+    stop = evidence["stop_commit"]
     terminal_stop = poll(lambda: (op if (op := api("/v1/operations/" + stop["id"]))["status"] == "succeeded" else None),
                          "Exact slot stop was not observed", 300)
+    validate_stop(target, terminal_stop)
+    validate_scale()
     poll(idle, "Executor fixture resources did not return to zero", 600)
     records = confirm_timelines(found["alpha"], found["beta"], docker)
-    marker(found["alpha"]["id"], "SPOTCI_SLOT_ACTIVE alpha")
+    # A forcibly stopped runner may lose its buffered logs. Its independently
+    # observed live slot, measured usage, exact stop operation and GitHub
+    # terminal non-success together prove execution and cancellation.
+    for slot, previous in (("alpha", target), ("beta", neighbor)):
+        current = records[slot]
+        for field in ("id", "installation_id", "repository", "run_id", "attempt", "sha",
+                      "instance_id", "generation", "runner_id", "runner_name"):
+            assert current[field] == previous[field], f"Terminal slot changed identity: {slot}, {field}"
+        for field in ("host_id", "slot_id", "generation", "route_label"):
+            assert current["execution"][field] == previous["execution"][field]
+    assert {"cancellation_requested", "worker_exit", "finished", "retired"} <= {e["kind"] for e in records["alpha"]["events"]}
     marker(found["beta"]["id"], "SPOTCI_ISOLATED_SLOT_OK beta")
     marker(docker["id"], "SPOTCI_ROOTLESS_BUILD_OK")
-    save(records=records, stop_observed=terminal_stop, github_run=final_run["conclusion"])
+    save(records=records, stop_observed=terminal_stop, github_run=final_run["conclusion"],
+         alpha_execution_evidence="observed_live_slot_measured_usage_exact_stop_terminal_non_success")
     # Observe two reconciliation intervals to assert intentional slot stop
     # did not trigger an automatic attempt or speculative resource revival.
     end = time.monotonic() + 125
     while time.monotonic() < end:
-        assert run_state()["run_attempt"] == 1 and run_state()["status"] == "completed"
-        assert api("/v1/fleet")["running"] == 0 and api("/v1/fleet")["queued"] == 0
+        assert checked_run()["status"] == "completed"
+        fleet = api("/v1/fleet")
+        assert fleet["running"] == 0 and fleet["queued"] == 0
+        assert idle(), "Fixture resources revived"
         time.sleep(10)
     assert idle()
-    restore_cap()
+    if not resume_run:
+        restore_cap()
+    assert api("/v1/fleet")["pool"]["limit"] == 1
     result = {
         "revision": command("git", "rev-parse", "HEAD"), "passed": True,
+        "run_id": run_id, "resumed": bool(resume_run),
         "container_jobs": 2, "distinct_slots": True, "same_verified_host": True,
         "target_stop_confirmed": True, "neighbor_completed": True,
         "rootless_vm_docker_build": True, "metadata_denial_verified": True,
@@ -446,17 +515,83 @@ try:
         "interfaces": ["console_api", "cli", "local_mcp"],
         "elapsed_seconds": round(time.monotonic() - started), "reproduction": "make demo-executors",
     }
+    if resume_run:
+        result["deployed_revision"] = env["DEMO_RESUME_RUNTIME_REVISION"]
+        result["reproduction"] = f"DEMO_RESUME_RUN_ID={run_id} DEMO_RESUME_RUNTIME_REVISION={result['deployed_revision']} make demo-executors"
     (artifacts / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"Live executor demo passed. Private evidence at {artifacts}", flush=True)
+
+
+def resume():
+    global request_id, run_id, evidence
+    evidence = json.loads((artifacts / "private-evidence.json").read_text())
+    run_id = int(resume_run)
+    assert evidence["run_id"] == run_id, "Resume run differs from original evidence"
+    target, neighbor, inventory = (evidence[key] for key in ("target", "neighbor", "shared_inventory"))
+    request_id = evidence.get("request_id")
+    if request_id is None:
+        title = re.fullmatch(r"Executors \((executors-[0-9]{14}-[0-9]+)\)", target["workflow"])
+        assert title, "Original dispatch identity missing"
+        request_id = title.group(1)
+        assert neighbor["workflow"] == target["workflow"]
+    assert re.fullmatch(r"executors-[0-9]{14}-[0-9]+", request_id)
+    runner_names.update((target["runner_name"], neighbor["runner_name"]))
+    preflight()
+    revision = env["DEMO_RESUME_RUNTIME_REVISION"]
+    assert re.fullmatch(r"[a-f0-9]{40}", revision)
+    deployed = json.loads(cloud("storage", "cat", f"gs://{project}-spotci-tfstate/releases/healthy.json"))
+    assert deployed["revision"] == revision, "Current deployment differs from run's expected runtime revision"
+    print("Revalidating completed fixture, exact stop, live cleanup, and successful neighbor and VM log markers", flush=True)
+    finalize(target, neighbor, inventory)
+
+
+def run():
+    global scale, dispatched, run_id
+    print("Checking reviewed private workflow, group restrictions, operator and idle capacity", flush=True)
+    preflight()
+    current_pool=api("/v1/fleet")["pool"]["id"]
+    scale_intent=api("/v1/operations/preview", {"kind":"scale_pool","target":current_pool,
+                                                 "limit":2,"duration_seconds":600})
+    scale_body={"intent_id":scale_intent["id"],"idempotency_key":request_id+"-scale", "confirm":True}
+    scale=poll(lambda:api("/v1/operations/commit",scale_body),"Temporary logical cap unavailable",45,interval=2)
+    assert scale["status"]=="succeeded" and api("/v1/fleet")["pool"]["limit"]==2
+    save(scale=scale)
+    dispatched = True
+    gh("workflow", "run", workflow, "-R", repo, "--ref", "main", "-f", f"request_id={request_id}")
+    run_id = poll(find_run, "Dispatched executor workflow not found", 180)
+    checked_run()
+    print("Waiting for both matrix jobs to enter distinct isolated slots on the same host", flush=True)
+    target, neighbor, shared_inventory = poll(both_running, "Concurrent approved container slots not observed", 600)
+    save(run_id=run_id, request_id=request_id, target=target, neighbor=neighbor, shared_inventory=shared_inventory)
+    time.sleep(15)
+    found = matrix_jobs()
+    assert all(found.get(slot, {}).get("status") == "in_progress" for slot in ("alpha", "beta"))
+    stop_one(target)
+    assert matrix_jobs()["beta"]["status"] == "in_progress", "Neighbor did not continue after slot stop"
+    print("Waiting for the stopped job, successful neighbor and subsequent Docker build", flush=True)
+    poll(lambda: checked_run()["status"] == "completed", "Fixture workflow did not complete", 1200, interval=10)
+    finalize(target, neighbor, shared_inventory)
+
+
+failed = False
+try:
+    if resume_run:
+        resume()
+    else:
+        run()
 except BaseException as error:
     failed = True
-    save(failed_stage=str(error))
+    if resume_run:
+        (artifacts / "resume-failure.json").write_text(json.dumps({"error": str(error)}) + "\n")
+    else:
+        save(failed_stage=str(error))
     raise
 finally:
-    try:
-        cleanup()
-    except Exception as error:
-        save(cleanup_error=str(error))
-        if not failed:
-            raise
-        print(f"Fixture cleanup incomplete: {error}", flush=True)
+    if not resume_run:
+        try:
+            cleanup()
+        except Exception as error:
+            save(cleanup_error=str(error))
+            if not failed:
+                raise
+            print(f"Fixture cleanup incomplete: {error}", flush=True)

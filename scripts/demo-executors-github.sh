@@ -14,15 +14,23 @@ request="executors-$(date -u +%Y%m%d%H%M%S)-$RANDOM"
 output=${DEMO_ARTIFACTS:-/tmp/spotci-$request}
 export DEMO_REQUEST="$request" DEMO_ARTIFACTS="$(realpath -m "$output")"
 case "$DEMO_ARTIFACTS/" in "$(pwd -P)/"*) echo 'Save private evidence outside source checkout' >&2; exit 1;; esac
-if [[ -e "$DEMO_ARTIFACTS" ]]; then
+if [[ -n ${DEMO_RESUME_RUN_ID:-} ]]; then
+    [[ "$DEMO_RESUME_RUN_ID" =~ ^[1-9][0-9]*$ && -n ${DEMO_ARTIFACTS:-} && -f "$DEMO_ARTIFACTS/private-evidence.json" && ! -e "$DEMO_ARTIFACTS/result.json" ]] || {
+        echo 'Resume requires an exact completed run ID and the original unfinished private evidence directory' >&2; exit 1;
+    }
+    : "${DEMO_RESUME_RUNTIME_REVISION:?set the exact deployed revision used for the original run}"
+    regressions=resume-regressions.log
+elif [[ -e "$DEMO_ARTIFACTS" ]]; then
     [[ -d "$DEMO_ARTIFACTS" && -z $(find "$DEMO_ARTIFACTS" -mindepth 1 -maxdepth 1 -print -quit) ]] || { echo 'Choose a new empty private evidence directory' >&2; exit 1; }
+    regressions=regressions.log
 else
     mkdir -p "$DEMO_ARTIFACTS"
+    regressions=regressions.log
 fi
 chmod 700 "$DEMO_ARTIFACTS"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-go test -race ./internal/executor ./internal/platform > "$DEMO_ARTIFACTS/regressions.log"
+go test -race ./internal/executor ./internal/platform > "$DEMO_ARTIFACTS/$regressions"
 go build -o "$work/spotci" ./cmd/spotci
 export DEMO_SPOTCI="$work/spotci"
 python3 -E scripts/demo-executors-github.py
