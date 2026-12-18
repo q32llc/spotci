@@ -32,3 +32,8 @@ test-release:
 # Provide publisher-owned artifact references and an independently secured signing key.
 release:
 	python3 scripts/release.py pack --output "$(RELEASE_OUTPUT)" --version "$(VERSION)" --revision "$(or $(REVISION),HEAD)" --service-image "$(SERVICE_IMAGE)" --runner-image "$(RUNNER_IMAGE)" --runner-image-id "$(RUNNER_IMAGE_ID)" --signing-key "$(SIGNING_KEY)"
+
+.PHONY: demo-install
+demo-install: test-release
+	go test -race ./internal/diagnostics
+	python3 scripts/demo-install.py
