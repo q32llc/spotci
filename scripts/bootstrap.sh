@@ -74,16 +74,14 @@ fi
 workspace=$(mktemp -d)
 trap 'rm -rf "$workspace"' EXIT
 registry="$REGION-docker.pkg.dev/$PROJECT/spotci"
+runner_id=""
 if [[ -n ${VERIFIED_RELEASE_MANIFEST:-} ]]; then
   revision=$(jq -er .revision "$VERIFIED_RELEASE_MANIFEST")
   service_image=$(jq -er .service_image "$VERIFIED_RELEASE_MANIFEST")
   runner_image=$(jq -er .runner_image "$VERIFIED_RELEASE_MANIFEST")
   runner_id=$(jq -er .runner_image_id "$VERIFIED_RELEASE_MANIFEST")
   [[ "$service_image" =~ ^[a-z0-9-]+-docker\.pkg\.dev/[a-z0-9-]+/[a-z0-9-]+/[a-z0-9-]+@sha256:[a-f0-9]{64}$ ]] || exit 1
-  [[ "$runner_image" =~ ^https://www\.googleapis\.com/compute/v1/projects/([a-z0-9-]+)/global/images/([a-z0-9-]+)$ ]] || exit 1
-  image_project=${BASH_REMATCH[1]}
-  image_name=${BASH_REMATCH[2]}
-  [[ $("$GCLOUD" compute images describe "$image_name" --project="$image_project" --format='value(id)') == "$runner_id" ]] || { echo 'Signed runner image identity mismatch.' >&2; exit 1; }
+  [[ "$runner_id" =~ ^[0-9]+$ ]] || { echo 'Invalid signed runner image identity.' >&2; exit 1; }
   [[ $("$GCLOUD" artifacts docker images describe "$service_image" --project="$PROJECT" --format='value(image_summary.digest)') == "${service_image##*@}" ]] || { echo 'Signed service image digest mismatch.' >&2; exit 1; }
   printf 'Using verified release revision %s\n' "$revision"
 else
@@ -98,12 +96,12 @@ elif [[ -n ${RELEASE_MANIFEST:-} ]]; then
   manifest_revision=$(jq -er .revision "$RELEASE_MANIFEST")
   service_image=$(jq -er .service_image "$RELEASE_MANIFEST")
   runner_image=$(jq -er .runner_image "$RELEASE_MANIFEST")
-  [[ "$manifest_revision" == "$revision" && "$service_image" == "$registry/service@sha256:"* && "$runner_image" == *"/projects/$PROJECT/global/images/"* ]] || {
+  [[ "$manifest_revision" == "$revision" && "$service_image" == "$registry/service@sha256:"* && "$runner_image" == "https://www.googleapis.com/compute/v1/projects/$PROJECT/global/images/"* ]] || {
     echo 'Artifact manifest does not match the selected revision and project.' >&2
     exit 1
   }
-  "$GCLOUD" artifacts docker images describe "$service_image" --project="$PROJECT" --format='value(image_summary.digest)' >/dev/null
-  "$GCLOUD" compute images describe "${runner_image##*/}" --project="$PROJECT" --format='value(selfLink)' >/dev/null
+  runner_id=$(jq -r 'if .runner_image_id == null then "" elif (.runner_image_id | tostring | test("^[0-9]+$")) then (.runner_image_id | tostring) else error("invalid runner image ID") end' "$RELEASE_MANIFEST")
+  [[ "${service_image##*@}" =~ ^sha256:[a-f0-9]{64}$ && $("$GCLOUD" artifacts docker images describe "$service_image" --project="$PROJECT" --format='value(image_summary.digest)') == "${service_image##*@}" ]] || { echo 'Service image digest mismatch.' >&2; exit 1; }
 else
   release_id="${revision:0:12}-$(date -u +%Y%m%d%H%M%S)"
   image_tag="$registry/service:$release_id"
@@ -117,19 +115,33 @@ else
   runner_image=$(cd "$workspace" && GCLOUD="$GCLOUD" IMAGE_BUCKET="$build_bucket" IMAGE_BUILDER_SERVICE_ACCOUNT="spotci-image-builder@$PROJECT.iam.gserviceaccount.com" IMAGE_SUBNETWORK=spotci-workers ./image/build.sh "$PROJECT" "$ZONE" "$release_id")
   [[ "$runner_image" == *"/images/"* ]] || { echo 'Image builder did not return an image URL' >&2; exit 1; }
 fi
+resolve_image_id() {
+  local image=$1 expected=$2 actual image_project image_name
+  [[ "$image" =~ ^https://www\.googleapis\.com/compute/v1/projects/([a-z0-9-]+)/global/images/([a-z0-9-]+)$ ]] || { echo 'Invalid immutable image URL.' >&2; return 1; }
+  image_project=${BASH_REMATCH[1]}
+  image_name=${BASH_REMATCH[2]}
+  actual=$("$GCLOUD" compute images describe "$image_name" --project="$image_project" --format='value(id)') || return 1
+  [[ "$actual" =~ ^[0-9]+$ && ( -z "$expected" || "$actual" == "$expected" ) ]] || { echo 'Image numeric identity mismatch.' >&2; return 1; }
+  printf '%s\n' "$actual"
+}
+runner_id=$(resolve_image_id "$runner_image" "${runner_id:-}")
 verify_container_host_image() {
   : "${SPOTCI_CONTAINER_HOST_IMAGE:?set immutable container host image URL}"
   : "${SPOTCI_CONTAINER_HOST_IMAGE_ID:?set pinned container host image numeric ID}"
-  [[ "$SPOTCI_CONTAINER_HOST_IMAGE" =~ ^https://www\.googleapis\.com/compute/v1/projects/([a-z0-9-]+)/global/images/([a-z0-9-]+)$ ]] || { echo 'Invalid container host image URL' >&2; return 1; }
-  local host_image_project=${BASH_REMATCH[1]} host_image_name=${BASH_REMATCH[2]}
-  [[ $("$GCLOUD" compute images describe "$host_image_name" --project="$host_image_project" --format='value(id)') == "$SPOTCI_CONTAINER_HOST_IMAGE_ID" ]] || { echo 'Container host image identity mismatch' >&2; return 1; }
+  [[ "$SPOTCI_CONTAINER_HOST_IMAGE_ID" =~ ^[0-9]+$ ]] || { echo 'Invalid container host image identity.' >&2; return 1; }
+  resolve_image_id "$SPOTCI_CONTAINER_HOST_IMAGE" "$SPOTCI_CONTAINER_HOST_IMAGE_ID" >/dev/null
 }
 managed_container=false
 if [[ -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed_pool != null' <<< "$SPOTCI_CONTAINER_CONFIG" >/dev/null; then managed_container=true; fi
-if [[ -n ${VERIFIED_RELEASE_MANIFEST:-} && "$managed_container" == true ]]; then
-  SPOTCI_CONTAINER_HOST_IMAGE=$(jq -er .container_host_image "$VERIFIED_RELEASE_MANIFEST")
-  SPOTCI_CONTAINER_HOST_IMAGE_ID=$(jq -er .container_host_image_id "$VERIFIED_RELEASE_MANIFEST")
-elif [[ -n ${RELEASE_MANIFEST:-} ]] && jq -e '.container_host_image and .container_host_image_id' "$RELEASE_MANIFEST" >/dev/null; then
+if [[ -n ${VERIFIED_RELEASE_MANIFEST:-} ]]; then
+  if [[ "$managed_container" == true ]] || jq -e 'has("container_host_image") or has("container_host_image_id")' "$VERIFIED_RELEASE_MANIFEST" >/dev/null; then
+    SPOTCI_CONTAINER_HOST_IMAGE=$(jq -er .container_host_image "$VERIFIED_RELEASE_MANIFEST")
+    SPOTCI_CONTAINER_HOST_IMAGE_ID=$(jq -er .container_host_image_id "$VERIFIED_RELEASE_MANIFEST")
+  else
+    SPOTCI_CONTAINER_HOST_IMAGE=""
+    SPOTCI_CONTAINER_HOST_IMAGE_ID=""
+  fi
+elif [[ -n ${RELEASE_MANIFEST:-} ]] && jq -e 'has("container_host_image") or has("container_host_image_id")' "$RELEASE_MANIFEST" >/dev/null; then
   SPOTCI_CONTAINER_HOST_IMAGE=$(jq -er .container_host_image "$RELEASE_MANIFEST")
   SPOTCI_CONTAINER_HOST_IMAGE_ID=$(jq -er .container_host_image_id "$RELEASE_MANIFEST")
 elif [[ -z ${VERIFIED_RELEASE_MANIFEST:-} && -z ${SPOTCI_CONTAINER_HOST_IMAGE:-} ]] && [[ -n ${CONTAINER_RUNNER_IMAGES:-} || "$managed_container" == true ]]; then
@@ -141,14 +153,16 @@ elif [[ -z ${VERIFIED_RELEASE_MANIFEST:-} && -z ${SPOTCI_CONTAINER_HOST_IMAGE:-}
   SPOTCI_CONTAINER_HOST_IMAGE_ID=$("$GCLOUD" compute images describe "${SPOTCI_CONTAINER_HOST_IMAGE##*/}" --project="$PROJECT" --format='value(id)')
 fi
 if [[ "$managed_container" == true || -n ${SPOTCI_CONTAINER_HOST_IMAGE:-} || -n ${SPOTCI_CONTAINER_HOST_IMAGE_ID:-} ]]; then verify_container_host_image; fi
-if [[ ${BUILD_ONLY:-0} == 1 ]]; then
-  python3 - "$revision" "$service_image" "$runner_image" "${SPOTCI_CONTAINER_HOST_IMAGE:-}" "${SPOTCI_CONTAINER_HOST_IMAGE_ID:-}" <<'PYBUILD'
+# Build-only and healthy deployment records share the same verified image identities.
+python3 - "$revision" "$service_image" "$runner_image" "$runner_id" "${SPOTCI_CONTAINER_HOST_IMAGE:-}" "${SPOTCI_CONTAINER_HOST_IMAGE_ID:-}" <<'PYBUILD' > "$workspace/release.json"
 import json, sys
-result = dict(zip(('revision','service_image','runner_image'),sys.argv[1:4]))
-if sys.argv[4]:
-    result.update(container_host_image=sys.argv[4], container_host_image_id=sys.argv[5])
+result = dict(zip(('revision','service_image','runner_image','runner_image_id'),sys.argv[1:5]))
+if sys.argv[5]:
+    result.update(container_host_image=sys.argv[5], container_host_image_id=sys.argv[6])
 print(json.dumps(result,indent=2))
 PYBUILD
+if [[ ${BUILD_ONLY:-0} == 1 ]]; then
+  cat "$workspace/release.json"
   exit 0
 fi
 build_runtime_args
@@ -192,12 +206,9 @@ if ! apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$servic
   fi
   exit 1
 fi
-python3 - "$revision" "$service_image" "$runner_image" "$remote_mcp" "${runner_id:-}" <<'PY' > "$workspace/release.json"
-import json, sys
-print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:4]),remote_mcp=sys.argv[4]=='true', runner_image_id=sys.argv[5] or None),indent=2))
-PY
+jq --argjson remote_mcp "$remote_mcp" '.remote_mcp=$remote_mcp' "$workspace/release.json" > "$workspace/deployed.json"
 "$TF" -chdir=terraform/runtime output -json installation_settings > "$workspace/settings.json"
-jq --slurpfile settings "$workspace/settings.json" '.installation_settings=$settings[0]' "$workspace/release.json" > "$workspace/healthy.json"
+jq --slurpfile settings "$workspace/settings.json" '.installation_settings=$settings[0]' "$workspace/deployed.json" > "$workspace/healthy.json"
 "$GCLOUD" storage cp "$workspace/healthy.json" "$manifest" --project="$PROJECT"
-cat "$workspace/release.json"
+cat "$workspace/deployed.json"
 "$TF" -chdir=terraform/runtime output -json | jq 'del(.installation_settings)'
