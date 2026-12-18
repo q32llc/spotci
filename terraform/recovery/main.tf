@@ -27,7 +27,9 @@ resource "google_iam_workload_identity_pool_provider" "github" {
     "google.subject"          = "assertion.sub"
     "attribute.repository_id" = "assertion.repository_id"
   }
-  attribute_condition = "assertion.repository_id == '${var.repository_id}' && assertion.repository == '${var.repository}' && assertion.ref == 'refs/heads/main' && assertion.sub == 'repo:${var.repository}:environment:spotci-recovery'"
+  # GitHub's immutable subject format includes owner and repository IDs.
+  # Bind the same trust boundary directly to the signed claims in either format.
+  attribute_condition = "assertion.repository_id == '${var.repository_id}' && assertion.repository == '${var.repository}' && assertion.ref == 'refs/heads/main' && assertion.environment == 'spotci-recovery'"
   oidc { issuer_uri = "https://token.actions.githubusercontent.com" }
 }
 resource "google_service_account_iam_member" "github" {
