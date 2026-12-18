@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import signal
 import tempfile
 import time
 import uuid
@@ -178,8 +179,12 @@ def main(workspace):
                                stderr=subprocess.DEVNULL, start_new_session=True)
     time.sleep(1)
     if pending.poll() is None:
-        pending.terminate()
-        pending.wait(timeout=30)
+        os.killpg(pending.pid, signal.SIGTERM)
+        try:
+            pending.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            os.killpg(pending.pid, signal.SIGKILL)
+            pending.wait(timeout=30)
     apply('install', BUNDLE, workspace, foundation=True)
     seed_credentials()
     dest, _ = apply('install', BUNDLE, workspace)
