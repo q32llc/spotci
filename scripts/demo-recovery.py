@@ -221,6 +221,23 @@ def capped(run):
     return hold, waiting, explanation
 
 
+def preview_after_reconciliation(kind, target):
+    # Idle pools can briefly have stale observations during rollout or
+    # reconciliation. A rejected preview changes no capacity; obtain a fresh
+    # observation and a new intent rather than bypassing the backend guard.
+    def ready():
+        current = fleet()
+        if current["health"] != "healthy":
+            return None
+        try:
+            return api("/v1/operations/preview", {"kind": kind, "target": target})
+        except HTTPStatus as error:
+            if error.status == 409:
+                return None
+            raise
+    return poll(ready, "Fresh reconciliation required for operator preview", 300, interval=5)
+
+
 def get_operation(op):
     return api("/v1/operations/" + op["id"])
 
@@ -450,7 +467,7 @@ try:
          reexecuted_job_names=sorted(expected), copied_job_names=sorted(copied))
 
     print("Pausing pool, verifying queued demand, then resuming and canceling a separate run", flush=True)
-    pause = commit(api("/v1/operations/preview", {"kind": "pause_pool", "target": pool_name}), "pause")
+    pause = commit(preview_after_reconciliation("pause_pool", pool_name), "pause")
     assert fleet()["pool"]["paused"]
     cancel_run = dispatch("cancel")
 
@@ -462,7 +479,7 @@ try:
 
     paused_job = poll(paused_demand, "Paused queued demand not observed", 180)
     assert clean_pool()
-    resumed = commit(api("/v1/operations/preview", {"kind": "resume_pool", "target": pool_name}), "resume")
+    resumed = commit(preview_after_reconciliation("resume_pool", pool_name), "resume")
     assert not fleet()["pool"]["paused"]
     pause = None
     holding, queued, explanation = poll(lambda: capped(cancel_run), "Resumed fixture queue not observed", 600)
