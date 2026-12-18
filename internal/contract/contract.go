@@ -19,30 +19,33 @@ type Event struct {
 }
 
 type Job struct {
-	ID             int64      `json:"id"`
-	InstallationID int64      `json:"installation_id"`
-	Repository     string     `json:"repository"`
-	RunID          int64      `json:"run_id"`
-	Attempt        int        `json:"attempt"`
-	SHA            string     `json:"sha"`
-	Name           string     `json:"name"`
-	Ref            string     `json:"ref,omitempty"`
-	ObservedAt     *time.Time `json:"observed_at,omitempty"`
-	Status         string     `json:"status"`
-	Conclusion     string     `json:"conclusion,omitempty"`
-	GitHubURL      string     `json:"github_url"`
-	RunnerID       int64      `json:"runner_id,omitempty"`
-	RunnerName     string     `json:"runner_name,omitempty"`
-	InstanceID     string     `json:"instance_id,omitempty"`
-	Generation     int64      `json:"generation,omitempty"`
-	Events         []Event    `json:"events"`
+	ID              int64      `json:"id"`
+	InstallationID  int64      `json:"installation_id"`
+	Repository      string     `json:"repository"`
+	RunID           int64      `json:"run_id"`
+	Attempt         int        `json:"attempt"`
+	SHA             string     `json:"sha"`
+	Name            string     `json:"name"`
+	Ref             string     `json:"ref,omitempty"`
+	ObservedAt      *time.Time `json:"observed_at,omitempty"`
+	Status          string     `json:"status"`
+	Conclusion      string     `json:"conclusion,omitempty"`
+	CancelRequested bool       `json:"cancel_requested,omitempty"`
+	Outcome         string     `json:"outcome,omitempty"`
+	Recovery        *Recovery  `json:"recovery,omitempty"`
+	GitHubURL       string     `json:"github_url"`
+	RunnerID        int64      `json:"runner_id,omitempty"`
+	RunnerName      string     `json:"runner_name,omitempty"`
+	InstanceID      string     `json:"instance_id,omitempty"`
+	Generation      int64      `json:"generation,omitempty"`
+	Events          []Event    `json:"events"`
 }
 
 type WorkerEvent struct {
 	InstanceID   string         `json:"instance_id"`
 	InstanceName string         `json:"instance_name"`
 	Generation   int64          `json:"generation"`
-	Kind         string         `json:"kind"` // boot, claim, heartbeat, exit
+	Kind         string         `json:"kind"` // boot, claim, heartbeat, exit, interrupted
 	Metrics      *WorkerMetrics `json:"metrics,omitempty"`
 }
 
@@ -64,4 +67,14 @@ type WorkerResponse struct {
 	Action     string `json:"action"` // wait, run, retire
 	JIT        string `json:"jit,omitempty"`
 	RunnerName string `json:"runner_name,omitempty"`
+}
+
+// Recovery describes an observed job-specific recovery attempt. IDs identify
+// the jobs GitHub reported in that attempt, including dependent jobs.
+type Recovery struct {
+	Status       string    `json:"status"`
+	RetryAttempt int       `json:"retry_attempt,omitempty"`
+	RerunJobIDs  []int64   `json:"rerun_job_ids,omitempty"`
+	ObservedAt   time.Time `json:"observed_at"`
+	Message      string    `json:"message"`
 }

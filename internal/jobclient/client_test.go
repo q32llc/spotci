@@ -47,3 +47,29 @@ func TestRejectsInsecureURLAndRedirects(t *testing.T) {
 		t.Fatal("followed redirect")
 	}
 }
+
+func TestControllerActorIsRequestLocal(t *testing.T) {
+	client, err := NewController("https://spotci.example", func(context.Context) (string, error) { return "token", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	actors := []string{}
+	client.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		actors = append(actors, r.Header.Get("X-SpotCI-Actor"))
+		if r.Header.Get("X-SpotCI-Identity") != "token" {
+			t.Fatal("missing service authentication")
+		}
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":"intent"}`))}, nil
+	})
+	for _, actor := range []string{"first@example.com", "second@example.com"} {
+		if _, err := client.ForActor(actor, "spotci.read spotci.write").Write(context.Background(), "/v1/operations/preview", map[string]string{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := client.Read(context.Background(), "/v1/fleet", nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(actors, ",") != "first@example.com,second@example.com," {
+		t.Fatalf("actor leaked between requests: %v", actors)
+	}
+}
