@@ -304,7 +304,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 				return err
 			}
 			st.Requests[id] = now
-			job.Events = addEvent(job.Events, "capacity_requested", now, "controller", "Requested one worker")
+			job.Events = addEvent(job.Events, "capacity_requested", now, "controller", "Requested a worker")
 			if err := j.Put(job); err != nil {
 				return err
 			}

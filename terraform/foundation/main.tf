@@ -88,7 +88,7 @@ resource "google_firestore_database" "state" {
   delete_protection_state = "DELETE_PROTECTION_ENABLED"
 }
 resource "google_firestore_index" "ordered_history" {
-  for_each    = toset(["SpotCIJobIndex", "SpotCIWorker"])
+  for_each    = toset(["SpotCIJobIndex", "SpotCIWorker", "SpotCIAudit", "SpotCIAuditByOperation"])
   project     = var.project
   database    = google_firestore_database.state.name
   collection  = each.key
