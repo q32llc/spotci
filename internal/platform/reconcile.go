@@ -9,39 +9,90 @@ import (
 	"time"
 
 	"github.com/q32llc/spotci/internal/contract"
+	"github.com/q32llc/spotci/internal/placement"
 )
 
 type poolView struct {
-	Worker      *worker
-	Candidate   int64
-	RequestedAt time.Time
-	ObservedAt  time.Time
-	Active      []contract.Job
+	ContainerSlots     int
+	Workers            map[string]*worker
+	Requests           map[int64]time.Time
+	RequestSizes       map[int64]string
+	RequestPools       map[int64]string
+	RegionHealth       map[string]placement.PoolHealth
+	WarmPending        map[string]warmAllocation
+	WarmReservedMicros int64
+	Policy             poolPolicy
+	PendingOperations  map[string]bool
+	Recoveries         map[int64]recoveryCandidate
+	ObservedAt         time.Time
+	Active             []contract.Job
 }
 
+func viewState(st state) poolView {
+	st.normalize()
+	return poolView{ContainerSlots: len(st.ContainerRegistrations), Workers: st.Workers, Requests: st.Requests, RequestSizes: st.RequestSizes, RequestPools: st.RequestPools, RegionHealth: st.RegionHealth, WarmPending: st.WarmPending, WarmReservedMicros: st.WarmBudget.ReservedMicros, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
+}
 func (s *Server) snapshot(ctx context.Context) (poolView, error) {
-	var view poolView
-	err := s.store.Update(ctx, func(st *state, j jobs) error {
-		view = poolView{Worker: st.Worker, Candidate: st.Candidate, RequestedAt: st.RequestedAt, ObservedAt: st.ObservedAt}
-		for id := range st.Active {
-			job, err := j.Get(id)
-			if err != nil {
-				return err
-			}
-			view.Active = append(view.Active, job)
-		}
-		sort.Slice(view.Active, func(i, k int) bool { return view.Active[i].ID < view.Active[k].ID })
-		return nil
-	})
-	return view, err
+	v, err := s.store.ReadPool(ctx)
+	sort.Slice(v.Active, func(i, j int) bool { return v.Active[i].ID < v.Active[j].ID })
+	return v, err
+}
+func (s *Server) hardLimit() int {
+	if s.cfg.MaxCapacity > 0 {
+		return s.cfg.MaxCapacity
+	}
+	return 2
+}
+func (p poolPolicy) limit(now time.Time, hard int) int {
+	if p.Limit > 0 && now.Before(p.ScaleExpiresAt) {
+		return min(p.Limit, hard)
+	}
+	return 1
 }
 func (v poolView) queued() int64 {
 	for _, job := range v.Active {
-		if job.Status == "queued" && (job.Execution == nil || job.Execution.Mode == "disposable_vm") {
+		if job.Status != "queued" || job.CancelRequested || (job.Execution != nil && job.Execution.Mode != "disposable_vm") {
+			continue
+		}
+		reserved := false
+		for _, wr := range v.Workers {
+			if wr.Candidate == job.ID && wr.Assigned == 0 && wr.Phase != "retire" {
+				reserved = true
+				break
+			}
+		}
+		if !reserved {
 			return job.ID
 		}
 	}
 	return 0
+}
+func (v poolView) pendingJobs() []int64 {
+	var ids []int64
+	for _, j := range v.Active {
+		if j.Status != "queued" || j.CancelRequested || (j.Execution != nil && j.Execution.Mode != "disposable_vm") {
+			continue
+		}
+		reserved := false
+		for _, w := range v.Workers {
+			if w.Candidate == j.ID && w.Assigned == 0 && w.Phase != "retire" {
+				reserved = true
+				break
+			}
+		}
+		if !reserved {
+			ids = append(ids, j.ID)
+		}
+	}
+	return ids
+}
+func (v poolView) hasDemand(id int64) bool {
+	for _, j := range v.Active {
+		if j.ID == id && j.Status == "queued" && !j.CancelRequested && (j.Execution == nil || j.Execution.Mode == "disposable_vm") {
+			return true
+		}
+	}
+	return false
 }
 func member(ob Observation, id, name string) *Instance {
 	for i := range ob.Instances {
@@ -52,6 +103,8 @@ func member(ob Observation, id, name string) *Instance {
 	}
 	return nil
 }
+func settled(m Instance) bool { return m.Action == "" || m.Action == "NONE" }
+
 func (s *Server) Reconcile(ctx context.Context) error {
 	return withLease(ctx, s.store, randomOwner(), s.now(), func(ctx context.Context) error {
 		if err := s.reconcile(ctx); err != nil {
@@ -61,30 +114,10 @@ func (s *Server) Reconcile(ctx context.Context) error {
 	})
 }
 func (s *Server) reconcile(ctx context.Context) error {
-	view, err := s.snapshot(ctx)
-	if err != nil {
+	if err := s.reconcileOperations(ctx); err != nil {
 		return err
 	}
-	// Refresh known jobs so a missed completion webhook does not keep demand live indefinitely.
-	for _, known := range view.Active {
-		job, refreshErr := s.github.Job(ctx, known.ID)
-		if refreshErr != nil {
-			slog.Warn("GitHub job observation unavailable", "job", known.ID, "error", refreshErr)
-			continue
-		}
-		if job.ID == known.ID && rank(job.Status) > 0 {
-			if err = s.observeJob(ctx, job, s.now(), "github API"); err != nil {
-				return err
-			}
-		}
-	}
-	if err = s.resolveExecutionChoices(ctx); err != nil {
-		return err
-	}
-	if err = s.reconcileContainerHost(ctx); err != nil {
-		return err
-	}
-	view, err = s.snapshot(ctx)
+	v, err := s.snapshot(ctx)
 	if err != nil {
 		return err
 	}
@@ -92,79 +125,241 @@ func (s *Server) reconcile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if ob.Target > 1 || len(ob.Instances) > 1 {
-		return errors.New("pool exceeds pilot capacity; investigate drift")
+	if ob.Target > s.hardLimit() || len(ob.Instances) > s.hardLimit() {
+		return errors.New("pool exceeds configured hard capacity; investigate drift")
 	}
-	queued := view.queued()
 	now := s.now()
-	if wr := view.Worker; wr != nil {
-		m := member(ob, wr.InstanceID, wr.Name)
-		if m == nil {
-			if err = s.github.Remove(ctx, wr.RunnerName); err != nil {
-				return err
-			}
-			if err = s.finishWorker(ctx, wr, now, "Worker absent from pool"); err != nil {
-				return err
-			}
-			// Re-read state/target on subsequent task to avoid creating capacity during deletion.
-			return nil
-		}
-		retire := wr.Phase == "retire" || wr.Phase == "claiming" && now.Sub(wr.Seen) > 2*time.Minute || now.Sub(wr.Seen) > 5*time.Minute || len(view.Active) == 0
-		if retire {
-			if err = s.markRetire(ctx, wr, now); err != nil {
-				return err
-			}
-			// Managed delete decrements desired target. Wait for prior operations to settle.
-			if m.Action == "NONE" || m.Action == "" {
-				if err = s.provider.Delete(ctx, *m); err != nil {
+	changed := false
+	for _, wr := range v.Workers {
+		if member(ob, wr.InstanceID, wr.Name) != nil {
+			if !wr.AbsentAt.IsZero() {
+				if err := s.store.Update(ctx, func(st *state, _ jobs) error {
+					w := st.Workers[wr.InstanceID]
+					if w != nil {
+						w.AbsentAt = time.Time{}
+						w.AbsentWhileRunning = false
+					}
+					return nil
+				}); err != nil {
 					return err
 				}
 			}
+			continue
 		}
+		// Persist loss evidence before refreshing GitHub's terminal stage or
+		// attempting registration cleanup. A busy stale registration can be
+		// retried without losing the worker's identity or recovery candidate.
+		confirmed, err := s.markLost(ctx, wr, now)
+		if err != nil {
+			return err
+		}
+		if !confirmed {
+			continue
+		}
+		if err := s.github.Remove(ctx, wr.RunnerName); err != nil {
+			slog.Warn("Absent worker registration cleanup pending", "error", err)
+			continue
+		}
+		if err := s.finishWorker(ctx, wr, now, "Worker absent from pool"); err != nil {
+			return err
+		}
+		changed = true
+	}
+	if err := s.enrichWorkloadIdentities(ctx, v); err != nil {
+		return err
+	}
+	for _, known := range v.Active {
+		job, err := s.github.Job(ctx, known.ID)
+		if err != nil {
+			slog.Warn("GitHub job observation unavailable", "job", known.ID, "error", err)
+			continue
+		}
+		if job.ID == known.ID && rank(job.Status) > 0 {
+			if err := s.observeJob(ctx, job, s.now(), "github API"); err != nil {
+				return err
+			}
+		}
+	}
+	if err := s.resolveExecutionChoices(ctx); err != nil {
+		return err
+	}
+	if err := s.reconcileContainerHost(ctx); err != nil {
+		return err
+	}
+	if err := s.reconcileRecovery(ctx); err != nil {
+		return err
+	}
+	if changed {
 		return nil
 	}
-	if queued == 0 {
-		if ob.Target != 0 {
-			if len(ob.Instances) == 0 {
-				return s.provider.Resize(ctx, 0)
+	v, err = s.snapshot(ctx)
+	if err != nil {
+		return err
+	}
+	limit := max(0, v.Policy.limit(now, s.hardLimit())-v.ContainerSlots)
+	for _, wr := range v.Workers {
+		m := member(ob, wr.InstanceID, wr.Name)
+		if m == nil {
+			continue
+		}
+		if m.ID == "" {
+			continue
+		}
+		if wr.Phase == "warm" {
+			continue
+		}
+		retire := wr.Phase == "retire" || wr.Phase == "claiming" && now.Sub(wr.Seen) > 2*time.Minute || now.Sub(wr.Seen) > 5*time.Minute || len(v.Active) == 0
+		if wr.Phase == "boot" && (wr.DrainOperation != "" || v.Policy.Paused || !v.hasDemand(wr.Candidate)) {
+			retire = true
+		}
+		if retire {
+			if s.waitForFinalMetrics(wr, now) {
+				continue
 			}
-			m := ob.Instances[0]
-			if m.Action == "NONE" || m.Action == "" {
-				return s.provider.Delete(ctx, m)
+			if err := s.markRetire(ctx, wr, now); err != nil {
+				return err
+			}
+			if settled(*m) {
+				if err := s.provider.Delete(ctx, *m); err != nil {
+					return err
+				}
+				return nil // Reobserve target before changing another instance.
 			}
 		}
+	}
+	if s.cfg.sizingEnabled() {
+		return s.reconcileSizedCapacity(ctx, v, ob, now)
+	}
+	queued := v.pendingJobsForLocation(s.cfg.Region)
+	// Running/registered workers already occupy slots. Keep assigned workers
+	// even when a temporary cap expires or a pool is paused.
+	live := 0
+	for _, w := range v.Workers {
+		if w.Phase != "retire" && w.Phase != "lost" {
+			live++
+		}
+	}
+	desired := min(limit, live+len(queued))
+	if v.Policy.Paused {
+		desired = live
+	}
+	desired = max(live, desired)
+	// Unclaimed capacity can be removed safely, without resizing down a
+	// managed group containing live workers (which could select an arbitrary VM).
+	for _, m := range ob.Instances {
+		if memberWorker(v.Workers, m) != nil {
+			continue
+		}
+		expired := false
+		for _, at := range v.Requests {
+			if now.Sub(at) > 8*time.Minute {
+				expired = true
+			}
+		}
+		if (ob.Target > desired || expired) && settled(m) {
+			if err := s.provider.Delete(ctx, m); err != nil {
+				return err
+			}
+			return s.store.Update(ctx, func(st *state, _ jobs) error { st.Requests = map[int64]time.Time{}; return nil })
+		}
+	}
+	if len(ob.Instances) == 0 && live == 0 && ob.Target > 0 {
+		expired := false
+		for _, at := range v.Requests {
+			if now.Sub(at) > 8*time.Minute {
+				expired = true
+			}
+		}
+		if desired == 0 || expired {
+			if err := s.provider.Resize(ctx, 0); err != nil {
+				return err
+			}
+			return s.store.Update(ctx, func(st *state, _ jobs) error { st.Requests = map[int64]time.Time{}; return nil })
+		}
+	}
+	if desired <= ob.Target || v.Policy.Paused {
 		return nil
 	}
-	// A VM that never reaches its supervisor must eventually be replaced.
-	if ob.Target == 1 && !view.RequestedAt.IsZero() && now.Sub(view.RequestedAt) > 8*time.Minute {
-		if len(ob.Instances) == 0 {
-			return s.provider.Resize(ctx, 0)
-		}
-		m := ob.Instances[0]
-		if m.Action == "NONE" || m.Action == "" {
-			return s.provider.Delete(ctx, m)
+	// Existing retirements must settle before allocating their replacement.
+	for _, w := range v.Workers {
+		if w.Phase == "retire" || w.Phase == "lost" {
+			return nil
 		}
 	}
-	if ob.Target == 0 && len(ob.Instances) == 0 {
-		if err = s.store.Update(ctx, func(st *state, j jobs) error {
-			job, err := j.Get(queued)
+	if len(ob.Instances) > ob.Target {
+		return nil
+	}
+	actualDesired := 0
+	if err := s.store.Update(ctx, func(st *state, j jobs) error {
+		if st.Policy.Paused {
+			return errNoDemand
+		}
+		current := viewState(*st)
+		for id := range st.Active {
+			job, err := j.Get(id)
 			if err != nil {
 				return err
 			}
-			if job.Status != "queued" {
-				return errNoDemand
-			}
-			st.Candidate = queued
-			st.RequestedAt = now
-			job.Events = addEvent(job.Events, "capacity_requested", now, "controller", "Requested one worker")
-			return j.Put(job)
-		}); err != nil {
-			if errors.Is(err, errNoDemand) {
-				return nil
-			}
-			return err
+			current.Active = append(current.Active, job)
 		}
-		return s.provider.Resize(ctx, 1)
+		sort.Slice(current.Active, func(i, j int) bool { return current.Active[i].ID < current.Active[j].ID })
+		ids := current.pendingJobsForLocation(s.cfg.Region)
+		actualDesired = min(desired, max(0, st.Policy.limit(now, s.hardLimit())-len(st.ContainerRegistrations)), live+len(ids))
+		if actualDesired <= ob.Target {
+			return errNoDemand
+		}
+		valid := map[int64]bool{}
+		for _, id := range ids {
+			valid[id] = true
+		}
+		for id := range st.Requests {
+			if !valid[id] {
+				delete(st.Requests, id)
+			}
+		}
+		for _, id := range ids {
+			if len(st.Requests) >= actualDesired-live {
+				break
+			}
+			if _, ok := st.Requests[id]; ok {
+				continue
+			}
+			job, err := j.Get(id)
+			if err != nil {
+				return err
+			}
+			_, allowed, err := s.queuePlacement(st, &job, s.cfg.DefaultSize, nil, now)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				continue
+			}
+			st.Requests[id] = now
+			job.Events = addEvent(job.Events, "capacity_requested", now, "controller", "Requested a worker")
+			if err := j.Put(job); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		if errors.Is(err, errNoDemand) {
+			return nil
+		}
+		return err
+	}
+	return s.provider.Resize(ctx, actualDesired)
+}
+func memberWorker(ws map[string]*worker, m Instance) *worker {
+	if w := ws[m.ID]; w != nil {
+		return w
+	}
+	if m.ID == "" {
+		for _, w := range ws {
+			if w.Name == m.Name {
+				return w
+			}
+		}
 	}
 	return nil
 }
@@ -173,41 +368,63 @@ var errNoDemand = errors.New("queued demand changed")
 
 func (s *Server) markRetire(ctx context.Context, wr *worker, now time.Time) error {
 	return s.store.Update(ctx, func(st *state, j jobs) error {
-		if st.Worker == nil || st.Worker.InstanceID != wr.InstanceID {
+		w := st.Workers[wr.InstanceID]
+		if w == nil || w.Generation != wr.Generation {
 			return nil
 		}
-		st.Worker.Phase = "retire"
-		return recordWorkerEvent(st.Worker, j, "retirement_requested", now, "controller", "Worker retirement requested")
+		w.Phase = "retire"
+		return recordWorkerEvent(w, j, "retirement_requested", now, "controller", "Worker retirement requested")
 	})
 }
 func (s *Server) finishWorker(ctx context.Context, wr *worker, now time.Time, detail string) error {
 	return s.store.Update(ctx, func(st *state, j jobs) error {
-		if st.Worker == nil || st.Worker.InstanceID != wr.InstanceID {
+		w := st.Workers[wr.InstanceID]
+		if w == nil || w.Generation != wr.Generation {
 			return nil
 		}
-		if st.Worker.Phase != "retire" {
-			if err := recordWorkerEvent(st.Worker, j, "loss_unknown", now, "controller", "Worker disappeared without observed retirement"); err != nil {
+		if err := recordWorkerEvent(w, j, "retired", now, "controller", detail); err != nil {
+			return err
+		}
+		w.RetiredAt = now
+		if w.Assigned != 0 {
+			job, err := j.Get(w.Assigned)
+			if err != nil {
+				return err
+			}
+			if err := s.recordSizingObservation(j, &job, w, now); err != nil {
+				return err
+			}
+			if err := j.Put(job); err != nil {
 				return err
 			}
 		}
-		if err := recordWorkerEvent(st.Worker, j, "retired", now, "controller", detail); err != nil {
+		if err := j.PutWorker(*w); err != nil {
 			return err
 		}
-		// Keep non-secret history for delayed GitHub assignment and diagnosis.
-		if err := j.PutWorker(*st.Worker); err != nil {
-			return err
+		if w.DrainOperation != "" {
+			status, message := "succeeded", "Worker retired"
+			for _, e := range w.Events {
+				if e.Kind == "loss_unknown" {
+					status, message = "failed", "Worker disappeared during drain"
+					break
+				}
+			}
+			if err := completeOperation(st, j, w.DrainOperation, status, message, now); err != nil {
+				return err
+			}
 		}
-		st.Worker = nil
-		st.Candidate = 0
-		st.RequestedAt = time.Time{}
+		delete(st.Workers, w.InstanceID)
+		delete(st.Requests, w.Candidate)
+		delete(st.RequestSizes, w.Candidate)
+		delete(st.RequestPools, w.Candidate)
 		return nil
 	})
 }
-func recordWorkerEvent(wr *worker, j jobs, kind string, now time.Time, source, detail string) error {
-	wr.Events = addEvent(wr.Events, kind, now, source, detail)
-	id := wr.Assigned
+func recordWorkerEvent(w *worker, j jobs, kind string, now time.Time, source, detail string) error {
+	w.Events = addEvent(w.Events, kind, now, source, detail)
+	id := w.Assigned
 	if id == 0 {
-		id = wr.Candidate
+		id = w.Candidate
 	}
 	if id == 0 {
 		return nil
@@ -235,71 +452,148 @@ func (s *Server) Worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.WorkerResponse, error) {
 	out := contract.WorkerResponse{Generation: e.Generation, Action: "wait"}
 	now := s.now()
-	view, err := s.snapshot(ctx)
+	v, err := s.snapshot(ctx)
 	if err != nil {
 		return out, err
 	}
+	wr := v.Workers[e.InstanceID]
+	if e.Kind == "claim" && wr != nil && wr.Phase == "warm" {
+		if wr.Generation != e.Generation || wr.Name != e.InstanceName {
+			out.Action = "retire"
+			return out, nil
+		}
+		action, err := s.warmClaim(ctx, wr, now)
+		if err != nil {
+			return out, err
+		}
+		if action != "promoted" {
+			out.Action = action
+			return out, nil
+		}
+		v, err = s.snapshot(ctx)
+		if err != nil {
+			return out, err
+		}
+		wr = v.Workers[e.InstanceID]
+	}
+	var actualShape, actualPool, actualLocation string
 	if e.Kind == "boot" || e.Kind == "claim" {
 		ob, err := s.provider.Observe(ctx)
 		if err != nil {
 			return out, err
 		}
 		m := member(ob, e.InstanceID, e.InstanceName)
-		if ob.Target == 1 && (len(ob.Instances) == 0 || (m != nil && m.ID == "")) {
-			// Regional group observations can lag the VM's first metadata request.
+		if ob.Target > 0 && (len(ob.Instances) == 0 || m != nil && m.ID == "") {
 			return out, errBusy
 		}
-		if m == nil || m.ID != e.InstanceID || m.Name != e.InstanceName || ob.Target != 1 || len(ob.Instances) != 1 {
+		if m == nil || m.ID != e.InstanceID || m.Name != e.InstanceName || ob.Target < 1 || ob.Target > s.hardLimit() || len(ob.Instances) > s.hardLimit() {
 			out.Action = "retire"
 			return out, nil
 		}
+		actualShape, actualPool, actualLocation = m.MachineType, m.PoolName, m.Location
+		if actualLocation == "" {
+			actualLocation = s.regionForPool(actualPool)
+		}
+		if s.cfg.sizingEnabled() && (actualShape == "" || !s.validShapePool(actualShape, actualPool) || wr != nil && wr.Size != "" && (wr.Size != actualShape || (wr.PoolName != "" && wr.PoolName != actualPool) || (wr.Location != "" && wr.Location != actualLocation))) {
+			out.Action = "retire"
+			return out, nil
+		}
+
 	}
 	if e.Kind == "boot" {
-		if view.Worker != nil {
-			if view.Worker.InstanceID != e.InstanceID {
-				return out, errBusy
-			}
-			if view.Worker.Phase != "boot" {
+		if wr != nil {
+			if wr.Phase != "boot" && wr.Phase != "warm" {
 				out.Action = "retire"
-				return out, s.markRetire(ctx, view.Worker, now)
+				return out, s.markRetire(ctx, wr, now)
 			}
 			return out, nil
 		}
-		candidate := view.queued()
-		if candidate == 0 {
+		candidate := v.queuedForLocation(s.cfg.Region)
+		warmID := ""
+		if s.cfg.sizingEnabled() {
+			candidate = s.candidateForPool(v, actualShape, actualPool)
+			if candidate == 0 {
+				warmID = s.warmForPool(v, actualShape, actualPool, now)
+			}
+		}
+		if candidate == 0 && warmID == "" || v.Policy.Paused || len(v.Workers)+v.ContainerSlots >= v.Policy.limit(now, s.hardLimit()) {
 			out.Action = "retire"
 			return out, nil
 		}
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
-			st.Worker = &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Candidate: candidate, Phase: "boot", Seen: now}
-			return recordWorkerEvent(st.Worker, j, "booting", now, "worker", "VM supervisor started")
+			if st.Policy.Paused {
+				return errNoDemand
+			}
+			if warmID != "" {
+				warm, ok := st.WarmPending[warmID]
+				if !ok || warm.Remaining < 1 || !now.Before(warm.Reservation.ExpiresAt) || !s.prewarmEnabled() {
+					return errNoDemand
+				}
+				w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Phase: "warm", Seen: now, Size: actualShape, PoolName: actualPool, Location: actualLocation, RequestedAt: warm.Reservation.StartsAt, WarmReservation: warmID, WarmWorkloadKey: warm.Reservation.WorkloadKey, WarmExpiresAt: warm.Reservation.ExpiresAt}
+				st.Workers[e.InstanceID] = w
+				warm.Remaining--
+				if warm.Remaining == 0 {
+					delete(st.WarmPending, warmID)
+				} else {
+					st.WarmPending[warmID] = warm
+				}
+				return recordWorkerEvent(w, j, "prewarm_booted", now, "worker", "Warm VM supervisor started")
+			}
+			job, err := j.Get(candidate)
+			if err != nil {
+				return err
+			}
+			if job.Status != "queued" || job.CancelRequested || !acceptsLocation(job, actualLocation) {
+				return errNoDemand
+			}
+			w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Candidate: candidate, Phase: "boot", Seen: now, Size: actualShape, PoolName: actualPool, Location: actualLocation, RequestedAt: st.Requests[candidate]}
+			if job.Placement != nil {
+				w.PlacementGeneration = job.Placement.Generation
+			}
+			st.Workers[e.InstanceID] = w
+			delete(st.Requests, candidate)
+			delete(st.RequestSizes, candidate)
+			delete(st.RequestPools, candidate)
+			if err := s.recordRegionRecovery(st, j, w, now); err != nil {
+				return err
+			}
+			return recordWorkerEvent(w, j, "booting", now, "worker", "VM supervisor started in "+actualLocation)
 		})
+		if errors.Is(err, errNoDemand) {
+			out.Action = "retire"
+			return out, nil
+		}
 		return out, err
 	}
-	wr := view.Worker
-	if wr == nil || wr.InstanceID != e.InstanceID || wr.Generation != e.Generation {
+	if wr == nil || wr.Generation != e.Generation || wr.Name != e.InstanceName {
 		out.Action = "retire"
 		return out, nil
 	}
 	switch e.Kind {
 	case "claim":
-		if wr.Phase != "boot" {
-			out.Action = "retire"
-			return out, s.markRetire(ctx, wr, now)
-		}
-		if view.queued() == 0 {
+		if wr.Phase != "boot" || wr.DrainOperation != "" || v.Policy.Paused || len(v.Workers)+v.ContainerSlots > v.Policy.limit(now, s.hardLimit()) || !v.hasDemand(wr.Candidate) {
 			out.Action = "retire"
 			return out, s.markRetire(ctx, wr, now)
 		}
 		name := fmt.Sprintf("spotci-%s-%d", e.InstanceID, e.Generation)
-		// Persist the unique registration name before making the external call.
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
-			w := st.Worker
+			w := st.Workers[e.InstanceID]
+			job, err := j.Get(w.Candidate)
+			if err != nil {
+				return err
+			}
+			if !acceptsLocation(job, actualLocation) {
+				return errNoDemand
+			}
 			w.RunnerName = name
 			w.Phase = "claiming"
 			w.Seen = now
 			return recordWorkerEvent(w, j, "registration_requested", now, "controller", "Requested JIT registration")
 		})
+		if errors.Is(err, errNoDemand) {
+			out.Action = "retire"
+			return out, s.markRetire(ctx, wr, now)
+		}
 		if err != nil {
 			return out, err
 		}
@@ -308,12 +602,26 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		if candidateErr != nil {
 			return out, candidateErr
 		}
+		location := wr.Location
+		if location == "" {
+			location = s.cfg.Region
+		}
 		if candidate.Execution != nil && candidate.Execution.RouteLabel != "" {
 			routed, ok := s.github.(routedGitHub)
 			if !ok {
-				return out, errors.New("route-specific disposable VM registration unavailable")
+				return out, errors.New("route-specific VM registration unavailable")
 			}
-			registration, err = routed.RegisterVMRoute(ctx, name, candidate.Execution.RouteLabel)
+			registration, err = routed.RegisterVMRoute(ctx, name, candidate.Execution.RouteLabel, location)
+		} else if regional, ok := s.github.(interface {
+			RegisterInLocation(context.Context, string, string) (Registration, error)
+		}); ok {
+			location := wr.Location
+			if location == "" {
+				location = s.cfg.Region
+			}
+			registration, err = regional.RegisterInLocation(ctx, name, location)
+		} else if s.cfg.regionalEnabled() {
+			err = errors.New("regional runner registration unavailable")
 		} else {
 			registration, err = s.github.Register(ctx, name)
 		}
@@ -323,7 +631,7 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 			return out, s.markRetire(ctx, wr, now)
 		}
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
-			w := st.Worker
+			w := st.Workers[e.InstanceID]
 			w.RunnerID = registration.ID
 			w.Phase = "registered"
 			w.Seen = now
@@ -337,20 +645,50 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		out.RunnerName = registration.Name
 		return out, nil
 	case "heartbeat":
-		if wr.Phase == "retire" {
+		if wr.Phase == "retire" && !s.waitForFinalMetrics(wr, now) || wr.Phase == "lost" {
 			out.Action = "retire"
 			return out, nil
 		}
-		return out, s.store.Update(ctx, func(st *state, _ jobs) error { st.Worker.Seen = now; return nil })
-	case "exit":
+		return out, s.store.Update(ctx, func(st *state, j jobs) error {
+			w := st.Workers[e.InstanceID]
+			w.Seen = now
+			s.acceptMetrics(w, e, now)
+			return s.updateAssignedSizing(j, w, now)
+		})
+	case "exit", "interrupted":
 		out.Action = "retire"
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
-			w := st.Worker
+			w := st.Workers[e.InstanceID]
+			priorPhase := w.Phase
 			w.Phase = "retire"
 			w.Seen = now
+			w.ExitSeen = true
+			s.acceptMetrics(w, e, now)
+			if err := s.updateAssignedSizing(j, w, now); err != nil {
+				return err
+			}
+			if e.Kind == "interrupted" {
+				if err := recordWorkerEvent(w, j, "worker_interrupted", now, "worker", "Supervisor interrupted by shutdown signal"); err != nil {
+					return err
+				}
+				if priorPhase != "retire" && w.Assigned != 0 {
+					job, err := j.Get(w.Assigned)
+					if err != nil {
+						return err
+					}
+					if job.Status == "in_progress" && !job.CancelRequested {
+						rec := recoveryCandidate{JobID: job.ID, WorkerID: w.InstanceID, Project: s.cfg.Project, RunID: job.RunID, Attempt: job.Attempt, DetectedAt: now, Status: "waiting"}
+						if err := recordWorkerEvent(w, j, "worker_lost", now, "worker", "Supervisor shutdown interrupted an assigned running job"); err != nil {
+							return err
+						}
+						return recoveryEvent(st, j, rec, "recovery_waiting", "Waiting for worker removal and terminal GitHub outcome", now, false)
+					}
+				}
+				return nil
+			}
 			return recordWorkerEvent(w, j, "worker_exit", now, "worker", "Runner process exited")
 		})
-		if err == nil {
+		if err == nil && s.dispatcher != nil {
 			if dispatchErr := s.dispatcher.Dispatch(ctx); dispatchErr != nil {
 				slog.Warn("worker exit dispatch failed", "error", dispatchErr)
 			}

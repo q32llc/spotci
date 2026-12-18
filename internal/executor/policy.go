@@ -22,7 +22,7 @@ type Resources struct {
 }
 
 func (r Resources) valid() bool {
-	return r.CPUMillis > 0 && r.CPUMillis <= 1000000 && r.MemoryMiB >= 128 && r.MemoryMiB <= 10000000 && r.PIDs >= 32 && r.PIDs <= 65536 && r.WorkspaceMiB >= 64 && r.WorkspaceMiB <= 1048576
+	return r.CPUMillis > 0 && r.CPUMillis <= 1000000 && r.MemoryMiB >= 128 && r.MemoryMiB <= 10000000 && r.PIDs >= 32 && r.PIDs <= 65536 && r.WorkspaceMiB >= 64 && r.WorkspaceMiB <= 1048576 && r.WorkspaceMiB <= r.MemoryMiB-64
 }
 
 type Workload struct {

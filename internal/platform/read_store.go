@@ -212,7 +212,7 @@ func (s *Datastore) ReadPool(ctx context.Context) (poolView, error) {
 		if err := json.Unmarshal(r.Data, &st); err != nil {
 			return err
 		}
-		v = poolView{Worker: st.Worker, Candidate: st.Candidate, RequestedAt: st.RequestedAt, ObservedAt: st.ObservedAt}
+		v = viewState(st)
 		keys := make([]*datastore.Key, 0, len(st.Active))
 		for id := range st.Active {
 			keys = append(keys, s.jobKey(id))
@@ -251,7 +251,7 @@ func (s *Datastore) ReadWorker(ctx context.Context, id string) (worker, error) {
 func (s *MemoryStore) ReadPool(_ context.Context) (poolView, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v := poolView{Worker: s.state.Worker, Candidate: s.state.Candidate, RequestedAt: s.state.RequestedAt, ObservedAt: s.state.ObservedAt}
+	v := viewState(s.state)
 	for id := range s.state.Active {
 		job, err := s.records.Get(id)
 		if err != nil {

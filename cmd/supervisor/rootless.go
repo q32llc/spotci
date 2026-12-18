@@ -17,6 +17,12 @@ import (
 // Rootful sockets are never exposed. The image's root-owned firewall blocks
 // metadata for the runner UID and every configured subordinate UID range.
 func rootlessDocker(ctx context.Context, account *user.User, uid, gid uint32) ([]string, func(), error) {
+	return rootlessDockerWithLog(ctx, account, uid, gid, nil)
+}
+
+// The synthetic dedicated-VM test may capture a bounded daemon bootstrap trace.
+// Production always passes nil; no runner credentials enter this daemon.
+func rootlessDockerWithLog(ctx context.Context, account *user.User, uid, gid uint32, diagnostic io.Writer) ([]string, func(), error) {
 	const binary = "/usr/bin/dockerd-rootless.sh"
 	if _, err := os.Stat(binary); errors.Is(err, os.ErrNotExist) {
 		// Existing pre-Docker worker images preserve their ordinary runner path.
@@ -39,7 +45,7 @@ func rootlessDocker(ctx context.Context, account *user.User, uid, gid uint32) ([
 		return nil, func() {}, err
 	}
 	socket := filepath.Join(runtimeDir, "docker.sock")
-	env := []string{"HOME=" + account.HomeDir, "USER=spotci-runner", "LOGNAME=spotci-runner", "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8", "XDG_RUNTIME_DIR=" + runtimeDir, "DOCKER_HOST=unix://" + socket, "DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns"}
+	env := []string{"HOME=" + account.HomeDir, "USER=spotci-runner", "LOGNAME=spotci-runner", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "XDG_RUNTIME_DIR=" + runtimeDir, "DOCKER_HOST=unix://" + socket, "DOCKERD_ROOTLESS_ROOTLESSKIT_NET=slirp4netns", "DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false"}
 	credentials := &syscall.Credential{Uid: uid, Gid: gid, Groups: []uint32{}}
 	daemonCtx, cancel := context.WithCancel(ctx)
 	daemon := exec.CommandContext(daemonCtx, binary, "--host=unix://"+socket, "--data-root="+filepath.Join(account.HomeDir, ".local/share/docker"))
@@ -47,6 +53,10 @@ func rootlessDocker(ctx context.Context, account *user.User, uid, gid uint32) ([
 	daemon.SysProcAttr = &syscall.SysProcAttr{Credential: credentials, Setpgid: true}
 	daemon.Stdout = io.Discard
 	daemon.Stderr = io.Discard
+	if diagnostic != nil {
+		daemon.Stdout = diagnostic
+		daemon.Stderr = diagnostic
+	}
 	daemon.Cancel = func() error {
 		if daemon.Process == nil {
 			return nil

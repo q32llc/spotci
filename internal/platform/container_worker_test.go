@@ -31,7 +31,7 @@ func (g *fixtureRoutedGitHub) RegisterContainer(_ context.Context, name string, 
 	g.containerNames = append(g.containerNames, name)
 	return Registration{ID: int64(len(g.containerNames) + 100), Name: name, JIT: "fixture-only-jit"}, nil
 }
-func (g *fixtureRoutedGitHub) RegisterVMRoute(ctx context.Context, name, label string) (Registration, error) {
+func (g *fixtureRoutedGitHub) RegisterVMRoute(ctx context.Context, name, label, location string) (Registration, error) {
 	return g.Register(ctx, name)
 }
 func containerFixture(t *testing.T) (*Server, *fakeProvider, *fixtureRoutedGitHub, ContainerRoute) {
@@ -39,6 +39,11 @@ func containerFixture(t *testing.T) (*Server, *fakeProvider, *fixtureRoutedGitHu
 	s, _, g, _ := fixture()
 	s.cfg.Mode = "controller"
 	s.cfg.RunnerGroupID = 7
+	_ = s.store.Update(context.Background(), func(st *state, _ jobs) error {
+		st.Policy.Limit = 2
+		st.Policy.ScaleExpiresAt = s.now().Add(time.Hour)
+		return nil
+	})
 	route := ContainerRoute{Approval: executor.Approval{Repository: s.cfg.Repository, Workflow: ".github/workflows/caller.yml", Job: "unit", Variant: strings.Repeat("a", 40), Image: "ghcr.io/example/runner@sha256:" + strings.Repeat("b", 64), Limits: executor.Resources{CPUMillis: 500, MemoryMiB: 256, PIDs: 64, WorkspaceMiB: 64}}, RoutePrefix: "spotci-container-unit", WorkflowRef: s.cfg.Repository + "/.github/workflows/shared.yml@" + strings.Repeat("c", 40)}
 	s.cfg.Containers = ContainerConfig{Enabled: true, ServiceAccount: "container@example", RunnerGroupID: 8, MaxSlots: 2, Routes: []ContainerRoute{route}, ManagedPool: &ManagedContainerPool{Name: "shared", Region: "region", MachineType: "e2-standard-2", Host: ContainerHostConfig{Host: executor.Host{MaxSlots: 2, CPUMillis: 1000, MemoryMiB: 512, WorkspaceMiB: 128}, HourlyCostMicros: 10000}}}
 	provider := &fakeProvider{}
@@ -176,5 +181,126 @@ func TestVerifiedRestrictedGitHubGroupAndWorkflow(t *testing.T) {
 	bad = true
 	if err := app.VerifyContainerRoute(context.Background(), job, route, cfg.Containers); err == nil {
 		t.Fatal("unapproved workflow group accepted")
+	}
+}
+
+func TestStopSlotOperationExactGenerationAndNeighbor(t *testing.T) {
+	ctx := context.Background()
+	s, provider, github, route := containerFixture(t)
+	provider.obs.Target = 1
+	provider.obs.Instances = []Instance{{ID: "11", Name: "vm-11", Action: "NONE"}}
+	host, _ := s.containerHost(ctx, "11", "vm-11")
+	for i := int64(1); i <= 2; i++ {
+		job := contract.Job{ID: i, InstallationID: s.cfg.InstallationID, Repository: s.cfg.Repository, RunID: 200 + i, Attempt: 1, Name: "unit", SHA: route.Approval.Variant, Status: "queued"}
+		job.Labels = []string{routeLabel(route, job)}
+		if err := s.observeJob(ctx, job, s.now(), "github"); err != nil {
+			t.Fatal(err)
+		}
+		github.jobs[i] = job
+	}
+	first, err := s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "poll"})
+	if err != nil || first.Action != "run" {
+		t.Fatal(err)
+	}
+	second, err := s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "poll", KnownSlots: []contract.ContainerIdentity{first.Assignment.Identity}})
+	if err != nil || second.Action != "run" {
+		t.Fatal(err)
+	}
+	for i, result := range []contract.ContainerResponse{first, second} {
+		identity := result.Assignment.Identity
+		if _, err = s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "started", Identity: &identity, RuntimeID: fmt.Sprintf("runtime-%d", i+1)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = s.store.Update(ctx, func(st *state, _ jobs) error { st.ObservedAt = s.now(); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	identity := first.Assignment.Identity
+	target := slotIdentity(identity).Key()
+	if _, err = s.previewOperation(ctx, "operator@example.com", contract.OperationPreview{Kind: contract.StopSlot, Target: target, Generation: int64(identity.Generation) + 1}); !errors.Is(err, errConflict) {
+		t.Fatalf("stale generation accepted: %v", err)
+	}
+	preview, err := s.previewOperation(ctx, "operator@example.com", contract.OperationPreview{Kind: contract.StopSlot, Target: target, Generation: int64(identity.Generation)})
+	if err != nil || len(preview.AffectedJobs) != 1 || preview.AffectedJobs[0] != 1 {
+		t.Fatalf("preview %+v %v", preview, err)
+	}
+	commit := contract.OperationCommit{IntentID: preview.ID, IdempotencyKey: "stop-test", Confirm: true}
+	result, err := s.commitOperation(ctx, "operator@example.com", commit)
+	if err != nil || result.Status != "pending" {
+		t.Fatalf("commit %+v %v", result, err)
+	}
+	duplicate, err := s.commitOperation(ctx, "operator@example.com", commit)
+	if err != nil || duplicate.ID != result.ID {
+		t.Fatal("stop replay changed intent")
+	}
+	firstStatus, _ := s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "heartbeat", Identity: &identity, RuntimeID: "runtime-1"})
+	if firstStatus.Action != "stop" {
+		t.Fatal("target not stopped")
+	}
+	neighbor := second.Assignment.Identity
+	neighborStatus, _ := s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "heartbeat", Identity: &neighbor, RuntimeID: "runtime-2"})
+	if neighborStatus.Action != "wait" {
+		t.Fatal("neighbor stopped")
+	}
+	a, _ := s.store.GetJob(ctx, 1)
+	b, _ := s.store.GetJob(ctx, 2)
+	if !a.CancelRequested || b.CancelRequested {
+		t.Fatal("cancellation was not slot-scoped")
+	}
+	if _, err = s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "released", Identity: &identity, RuntimeID: "runtime-1"}); err != nil {
+		t.Fatal(err)
+	}
+	result, err = s.commitOperation(ctx, "operator@example.com", commit)
+	if err != nil || result.Status != "succeeded" {
+		t.Fatalf("cleanup did not complete audited operation %+v %v", result, err)
+	}
+}
+
+func TestManagedContainerBootTimeoutAndSharedLogicalCap(t *testing.T) {
+	ctx := context.Background()
+	s, provider, github, route := containerFixture(t)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	s.now = func() time.Time { return now }
+	for i := int64(1); i <= 2; i++ {
+		job := contract.Job{ID: i, InstallationID: s.cfg.InstallationID, Repository: s.cfg.Repository, RunID: 300 + i, Attempt: 1, Name: "unit", SHA: route.Approval.Variant, Status: "queued"}
+		job.Labels = []string{routeLabel(route, job)}
+		github.jobs[i] = job
+		if err := s.observeJob(ctx, job, now, "github"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.resolveExecutionChoices(ctx); err != nil {
+		t.Fatal(err)
+	}
+	vm := s.provider.(*fakeProvider)
+	vm.obs.Target = 2
+	if err := s.reconcileContainerHost(ctx); err != nil || provider.obs.Target != 0 {
+		t.Fatal("container host allocated while VM cap occupied")
+	}
+	vm.obs.Target = 1
+	if err := s.reconcileContainerHost(ctx); err != nil || provider.obs.Target != 1 {
+		t.Fatal("host not requested after capacity available")
+	}
+	now = now.Add(9 * time.Minute)
+	if err := s.reconcileContainerHost(ctx); err != nil || provider.obs.Target != 0 {
+		t.Fatal("stalled managed host not reset")
+	}
+	if err := s.reconcileContainerHost(ctx); err != nil || provider.obs.Target != 1 {
+		t.Fatal("host demand did not retry")
+	}
+	provider.obs.Instances = []Instance{{ID: "11", Name: "vm-11", Action: "NONE"}}
+	host, _ := s.containerHost(ctx, "11", "vm-11")
+	first, err := s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "poll"})
+	if err != nil || first.Action != "run" {
+		t.Fatal("first slot not reserved")
+	}
+	second, err := s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "poll", KnownSlots: []contract.ContainerIdentity{first.Assignment.Identity}})
+	if err != nil || second.Action != "wait" {
+		t.Fatal("VM plus container exceeded aggregate slot cap")
+	}
+	vm.obs.Target = 0
+	second, err = s.containerEvent(ctx, host, contract.ContainerEvent{Kind: "poll", KnownSlots: []contract.ContainerIdentity{first.Assignment.Identity}})
+	if err != nil || second.Action != "run" {
+		t.Fatal("released VM capacity did not admit second slot")
 	}
 }

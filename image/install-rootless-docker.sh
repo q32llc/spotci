@@ -19,10 +19,33 @@ Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/spotci-docker.asc
 EOF
 apt-get update
-apt-get install -y uidmap slirp4netns fuse-overlayfs dbus-user-session docker-ce docker-ce-cli containerd.io docker-ce-rootless-extras docker-buildx-plugin
+apt-get install -y apparmor procps iproute2 iptables uidmap slirp4netns fuse-overlayfs dbus-user-session docker-ce docker-ce-cli containerd.io docker-ce-rootless-extras docker-buildx-plugin
 [[ ! -S /var/run/docker.sock ]]
 command -v dockerd-rootless.sh >/dev/null
 # Verify the image's dedicated runner account has disjoint subordinate IDs.
 for file in /etc/subuid /etc/subgid; do
   awk -F: '$1 == "spotci-runner" {sum += $3} END {exit !(sum >= 65536)}' "$file" || { echo 'Runner requires subordinate UID/GID range' >&2; exit 1; }
 done
+
+# Ubuntu 24.04 restricts unprivileged user namespaces. Load the package's
+# specific RootlessKit profile, or add a narrowly attached profile if a newer
+# package names the executable docker-rootlesskit. Never disable the system
+# AppArmor user-namespace restriction.
+rootlesskit=$(command -v docker-rootlesskit || command -v rootlesskit)
+if [[ $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0) == 1 ]]; then
+  profile=$(grep -lF "$rootlesskit" /etc/apparmor.d/* 2>/dev/null | head -1 || true)
+  if [[ -n "$profile" ]] && grep -q 'userns,' "$profile"; then
+    apparmor_parser -r "$profile"
+  else
+    profile=/etc/apparmor.d/spotci-rootlesskit
+    cat > "$profile" <<EOF
+abi <abi/4.0>,
+include <tunables/global>
+
+profile spotci-rootlesskit "$rootlesskit" flags=(unconfined) {
+  userns,
+}
+EOF
+    apparmor_parser -r "$profile"
+  fi
+fi

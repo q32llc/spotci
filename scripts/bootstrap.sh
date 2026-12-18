@@ -8,9 +8,8 @@ GCLOUD=${GCLOUD:-gcloud}
 TF=${TF:-terraform}
 STATE_BUCKET="${PROJECT}-spotci-tfstate"
 export TF_IN_AUTOMATION=1 TF_INPUT=0
-if [[ "$GCLOUD" == *gcloud-erik && -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; then
-  export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/gcloud-erik/application_default_credentials.json"
-fi
+umask 077
+source scripts/runtime-settings.sh
 printf 'Target project: %s\nRegion: %s\n' "$PROJECT" "$REGION"
 "$GCLOUD" projects describe "$PROJECT" --format='table(projectId,name,lifecycleState)'
 if [[ $("$GCLOUD" billing projects describe "$PROJECT" --format='value(billingEnabled)') != True ]]; then
@@ -46,6 +45,10 @@ if [[ ${FOUNDATION_ONLY:-0} == 1 ]]; then
   "$TF" -chdir=terraform/foundation output -json
   exit 0
 fi
+if [[ ${BUILD_ONLY:-0} != 1 ]]; then
+  setup_tf terraform/runtime runtime
+  load_runtime_settings
+fi
 : "${ZONE:?set ZONE to a zone in REGION}"
 [[ "$ZONE" == "$REGION"-* ]] || { echo 'ZONE must be in REGION' >&2; exit 1; }
 if [[ ${BUILD_ONLY:-0} != 1 ]]; then
@@ -68,15 +71,30 @@ if [[ ${BUILD_ONLY:-0} != 1 ]]; then
     fi
   fi
 fi
-revision=$(git rev-parse --verify "${REVISION:-HEAD}^{commit}")
-# Build only a committed revision, with no untracked local config in the context.
 workspace=$(mktemp -d)
 trap 'rm -rf "$workspace"' EXIT
-git archive "$revision" | tar -x -C "$workspace"
-printf 'Building trusted revision %s\n' "$revision"
-(cd "$workspace" && go test -race ./...)
 registry="$REGION-docker.pkg.dev/$PROJECT/spotci"
-if [[ -n ${RELEASE_MANIFEST:-} ]]; then
+if [[ -n ${VERIFIED_RELEASE_MANIFEST:-} ]]; then
+  revision=$(jq -er .revision "$VERIFIED_RELEASE_MANIFEST")
+  service_image=$(jq -er .service_image "$VERIFIED_RELEASE_MANIFEST")
+  runner_image=$(jq -er .runner_image "$VERIFIED_RELEASE_MANIFEST")
+  runner_id=$(jq -er .runner_image_id "$VERIFIED_RELEASE_MANIFEST")
+  [[ "$service_image" =~ ^[a-z0-9-]+-docker\.pkg\.dev/[a-z0-9-]+/[a-z0-9-]+/[a-z0-9-]+@sha256:[a-f0-9]{64}$ ]] || exit 1
+  [[ "$runner_image" =~ ^https://www\.googleapis\.com/compute/v1/projects/([a-z0-9-]+)/global/images/([a-z0-9-]+)$ ]] || exit 1
+  image_project=${BASH_REMATCH[1]}
+  image_name=${BASH_REMATCH[2]}
+  [[ $("$GCLOUD" compute images describe "$image_name" --project="$image_project" --format='value(id)') == "$runner_id" ]] || { echo 'Signed runner image identity mismatch.' >&2; exit 1; }
+  [[ $("$GCLOUD" artifacts docker images describe "$service_image" --project="$PROJECT" --format='value(image_summary.digest)') == "${service_image##*@}" ]] || { echo 'Signed service image digest mismatch.' >&2; exit 1; }
+  printf 'Using verified release revision %s\n' "$revision"
+else
+  revision=$(git rev-parse --verify "${REVISION:-HEAD}^{commit}")
+  git archive "$revision" | tar -x -C "$workspace"
+  printf 'Building trusted revision %s\n' "$revision"
+  (cd "$workspace" && go test -race ./...)
+fi
+if [[ -n ${VERIFIED_RELEASE_MANIFEST:-} ]]; then
+  : # Verified images above belong to the signed customer release.
+elif [[ -n ${RELEASE_MANIFEST:-} ]]; then
   manifest_revision=$(jq -er .revision "$RELEASE_MANIFEST")
   service_image=$(jq -er .service_image "$RELEASE_MANIFEST")
   runner_image=$(jq -er .runner_image "$RELEASE_MANIFEST")
@@ -106,7 +124,10 @@ print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1
 PYBUILD
   exit 0
 fi
-setup_tf terraform/runtime runtime
+if [[ -n ${VERIFIED_RELEASE_MANIFEST:-} && -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed_pool != null' <<< "$SPOTCI_CONTAINER_CONFIG" >/dev/null; then
+  SPOTCI_CONTAINER_HOST_IMAGE=$(jq -er .container_host_image "$VERIFIED_RELEASE_MANIFEST")
+  SPOTCI_CONTAINER_HOST_IMAGE_ID=$(jq -er .container_host_image_id "$VERIFIED_RELEASE_MANIFEST")
+fi
 if [[ -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed_pool != null' <<< "$SPOTCI_CONTAINER_CONFIG" >/dev/null; then
   : "${SPOTCI_CONTAINER_HOST_IMAGE:?set immutable container host image URL}"
   : "${SPOTCI_CONTAINER_HOST_IMAGE_ID:?set pinned container host image numeric ID}"
@@ -115,11 +136,11 @@ if [[ -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed
   host_image_name=${BASH_REMATCH[2]}
   [[ $("$GCLOUD" compute images describe "$host_image_name" --project="$host_image_project" --format='value(id)') == "$SPOTCI_CONTAINER_HOST_IMAGE_ID" ]] || { echo 'Container host image identity mismatch' >&2; exit 1; }
 fi
-runtime_args=(-var="container_host_image=${SPOTCI_CONTAINER_HOST_IMAGE:-}" -var="container_config=${SPOTCI_CONTAINER_CONFIG:-}" -var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
+build_runtime_args
 if [[ ${IAP_INITIAL_SETUP:-0} == 1 ]]; then
   # The service stays IAM-private and its application denies requests without IAP.
   apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var='enable_iap=false' -var="enable_remote_mcp=$remote_mcp"
-  "$TF" -chdir=terraform/runtime output -json
+  "$TF" -chdir=terraform/runtime output -json | jq 'del(.installation_settings)'
   echo 'Initial private console created. Enable IAP in Cloud Console and rerun bootstrap with IAP_INITIAL_SETUP unset.' >&2
   exit 1
 fi
@@ -140,15 +161,27 @@ if ! apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$servic
     old_runner=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["runner_image"])' "$prior")
     echo 'Restoring last healthy release.' >&2
     old_mcp=$(jq -r '.remote_mcp // false' "$prior")
-    apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$old_service" -var="runner_image=$old_runner" -var="enable_remote_mcp=$old_mcp"
-    healthy "$old_mcp"
+    (
+      previous_settings=$(jq -c '.installation_settings // {}' "$prior")
+      if [[ "$previous_settings" == '{}' ]]; then previous_settings=$runtime_settings; fi
+      if jq -e '[.zone,.github_org,.github_repository,.github_app_id,.github_installation_id,.github_runner_group_id,.viewer_member] | all(. != null and . != "")' <<< "$previous_settings" >/dev/null; then
+        runtime_settings=$previous_settings
+        jq -e --arg project "$PROJECT" --arg region "$REGION" '.project==$project and .region==$region' <<< "$runtime_settings" >/dev/null
+        restore_runtime_settings
+        build_runtime_args
+      fi
+      apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$old_service" -var="runner_image=$old_runner" -var="enable_remote_mcp=$old_mcp"
+      healthy "$old_mcp"
+    )
   fi
   exit 1
 fi
-python3 - "$revision" "$service_image" "$runner_image" "$remote_mcp" <<'PY' > "$workspace/release.json"
+python3 - "$revision" "$service_image" "$runner_image" "$remote_mcp" "${runner_id:-}" <<'PY' > "$workspace/release.json"
 import json, sys
-print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:4]),remote_mcp=sys.argv[4]=='true'),indent=2))
+print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:4]),remote_mcp=sys.argv[4]=='true', runner_image_id=sys.argv[5] or None),indent=2))
 PY
-"$GCLOUD" storage cp "$workspace/release.json" "$manifest" --project="$PROJECT"
+"$TF" -chdir=terraform/runtime output -json installation_settings > "$workspace/settings.json"
+jq --slurpfile settings "$workspace/settings.json" '.installation_settings=$settings[0]' "$workspace/release.json" > "$workspace/healthy.json"
+"$GCLOUD" storage cp "$workspace/healthy.json" "$manifest" --project="$PROJECT"
 cat "$workspace/release.json"
-"$TF" -chdir=terraform/runtime output -json
+"$TF" -chdir=terraform/runtime output -json | jq 'del(.installation_settings)'

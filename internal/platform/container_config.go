@@ -67,6 +67,16 @@ func parseContainerConfig(raw, repository string, vmGroup int64) (ContainerConfi
 	seenHosts, seenRoutes := map[string]bool{}, map[string]bool{}
 	if cfg.ManagedPool != nil {
 		managed := cfg.ManagedPool
+		supported := false
+		for _, shape := range sizeCatalog {
+			if shape.ID == managed.MachineType {
+				supported = managed.Host.CPUMillis <= int64(shape.VCPU)*1000-250 && managed.Host.MemoryMiB <= shape.MemoryMiB-512 && managed.Host.WorkspaceMiB <= managed.Host.MemoryMiB
+				break
+			}
+		}
+		if !supported {
+			return cfg, errors.New("managed container host limits exceed the machine shape after OS headroom")
+		}
 		if len(cfg.Hosts) != 0 || managed.Name == "" || managed.Region == "" || managed.MachineType == "" || managed.Host.MaxSlots < 1 || managed.Host.CPUMillis < 1 || managed.Host.MemoryMiB < 128 || managed.Host.WorkspaceMiB < 64 || managed.Host.HourlyCostMicros < 1 {
 			return cfg, errors.New("invalid managed container host pool")
 		}
@@ -147,7 +157,7 @@ func initialExecution(labels []string) *contract.ExecutionInfo {
 type routedGitHub interface {
 	VerifyContainerRoute(context.Context, contract.Job, ContainerRoute, ContainerConfig) error
 	RegisterContainer(context.Context, string, contract.Job, ContainerRoute, ContainerConfig) (Registration, error)
-	RegisterVMRoute(context.Context, string, string) (Registration, error)
+	RegisterVMRoute(context.Context, string, string, string) (Registration, error)
 }
 
 func (a *GitHubApp) VerifyContainerRoute(ctx context.Context, job contract.Job, route ContainerRoute, config ContainerConfig) error {
@@ -238,11 +248,11 @@ func (a *GitHubApp) RegisterContainer(ctx context.Context, name string, job cont
 	}
 	return a.registerLabels(ctx, name, config.RunnerGroupID, []string{"self-hosted", "Linux", "X64", routeLabel(route, job)})
 }
-func (a *GitHubApp) RegisterVMRoute(ctx context.Context, name, label string) (Registration, error) {
+func (a *GitHubApp) RegisterVMRoute(ctx context.Context, name, label, location string) (Registration, error) {
 	if !routePattern.MatchString(label) {
 		return Registration{}, errors.New("invalid executor route label")
 	}
-	return a.registerLabels(ctx, name, a.cfg.RunnerGroupID, []string{"self-hosted", "Linux", "X64", "spotci", label})
+	return a.registerLabels(ctx, name, a.cfg.RunnerGroupID, append(a.vmLabels(location), label))
 }
 
 func (s *Server) selectExecution(ctx context.Context, job contract.Job) *contract.ExecutionInfo {
@@ -252,6 +262,9 @@ func (s *Server) selectExecution(ctx context.Context, job contract.Job) *contrac
 	}
 	if label == "" {
 		return vm("Disposable VM is the default executor.")
+	}
+	if !acceptsLocation(job, s.cfg.Region) {
+		return vm("Requested region is outside the primary-region container pool; using a disposable VM.")
 	}
 	if !s.cfg.Containers.Enabled {
 		return vm("Container pools are disabled; using a disposable VM.")

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -23,12 +24,83 @@ import (
 
 type Config struct {
 	Mode, Project, Region, Pool, Org, Repository, AppID, PrivateKeyFile, WebhookSecretFile, ControllerURL, Queue, TaskSA, WorkerSA, APISA, MCPSA string
+	OperatorEmail                                                                                                                                string
+	MaxCapacity                                                                                                                                  int
+	DefaultSize                                                                                                                                  string
+	SizePools                                                                                                                                    map[string]string
+	SizeRates                                                                                                                                    map[string]int64
+	SecondaryRegion                                                                                                                              string
+	SecondarySizePools                                                                                                                           map[string]string
+	PrimaryRegionLimit, SecondaryRegionLimit                                                                                                     int
+	PrewarmBudgetMicros                                                                                                                          int64
+	PrewarmMinutes                                                                                                                               int
 	Containers                                                                                                                                   ContainerConfig
 	InstallationID, RunnerGroupID                                                                                                                int64
 }
 
 func ConfigFromEnv() (Config, error) {
 	c := Config{Mode: os.Getenv("MODE"), Project: os.Getenv("PROJECT_ID"), Region: os.Getenv("REGION"), Pool: os.Getenv("POOL_NAME"), Org: os.Getenv("GITHUB_ORG"), Repository: os.Getenv("GITHUB_REPOSITORY"), AppID: os.Getenv("GITHUB_APP_ID"), PrivateKeyFile: os.Getenv("GITHUB_PRIVATE_KEY_FILE"), WebhookSecretFile: os.Getenv("GITHUB_WEBHOOK_SECRET_FILE"), ControllerURL: strings.TrimRight(os.Getenv("CONTROLLER_URL"), "/"), Queue: os.Getenv("TASK_QUEUE"), TaskSA: os.Getenv("TASK_SERVICE_ACCOUNT"), WorkerSA: os.Getenv("WORKER_SERVICE_ACCOUNT"), APISA: os.Getenv("API_SERVICE_ACCOUNT"), MCPSA: os.Getenv("MCP_SERVICE_ACCOUNT")}
+	c.OperatorEmail = strings.ToLower(strings.TrimSpace(os.Getenv("SPOTCI_OPERATOR_EMAIL")))
+	c.MaxCapacity = 2
+	if raw := os.Getenv("SPOTCI_MAX_CAPACITY"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 20 {
+			return c, errors.New("SPOTCI_MAX_CAPACITY must be 1–20")
+		}
+		c.MaxCapacity = n
+	}
+	c.DefaultSize = strings.TrimSpace(os.Getenv("SPOTCI_DEFAULT_SIZE"))
+	if raw := os.Getenv("SPOTCI_SIZE_POOLS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &c.SizePools); err != nil {
+			return c, errors.New("invalid SPOTCI_SIZE_POOLS JSON mapping")
+		}
+	}
+	if raw := os.Getenv("SPOTCI_SIZE_RATES"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &c.SizeRates); err != nil {
+			return c, errors.New("invalid SPOTCI_SIZE_RATES JSON mapping")
+		}
+	}
+	if raw := os.Getenv("SPOTCI_PREWARM_BUDGET_MICROS"); raw != "" {
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 0 {
+			return c, errors.New("invalid SPOTCI_PREWARM_BUDGET_MICROS")
+		}
+		c.PrewarmBudgetMicros = n
+	}
+	if c.PrewarmBudgetMicros > 0 {
+		c.PrewarmMinutes = 5
+	}
+	if raw := os.Getenv("SPOTCI_PREWARM_MINUTES"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 || n > 30 {
+			return c, errors.New("invalid SPOTCI_PREWARM_MINUTES")
+		}
+		c.PrewarmMinutes = n
+	}
+	c.SecondaryRegion = strings.TrimSpace(os.Getenv("SPOTCI_SECONDARY_REGION"))
+	if raw := os.Getenv("SPOTCI_SECONDARY_SIZE_POOLS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &c.SecondarySizePools); err != nil {
+			return c, errors.New("invalid SPOTCI_SECONDARY_SIZE_POOLS JSON mapping")
+		}
+	}
+	for _, setting := range []struct {
+		key   string
+		value *int
+	}{{"SPOTCI_PRIMARY_REGION_LIMIT", &c.PrimaryRegionLimit}, {"SPOTCI_SECONDARY_REGION_LIMIT", &c.SecondaryRegionLimit}} {
+		if raw := os.Getenv(setting.key); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || n > c.MaxCapacity {
+				return c, fmt.Errorf("invalid %s", setting.key)
+			}
+			*setting.value = n
+		}
+	}
+	if err := validateRegionalConfig(c); err != nil {
+		return c, err
+	}
+	if err := validateSizingConfig(c); err != nil {
+		return c, err
+	}
 	c.InstallationID, _ = strconv.ParseInt(os.Getenv("GITHUB_INSTALLATION_ID"), 10, 64)
 	c.RunnerGroupID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUNNER_GROUP_ID"), 10, 64)
 	var err error
@@ -44,6 +116,9 @@ func ConfigFromEnv() (Config, error) {
 	}
 	if c.Containers.Enabled && (c.Containers.ServiceAccount == c.WorkerSA || c.Containers.ServiceAccount == c.TaskSA || c.Containers.ServiceAccount == c.APISA || c.Containers.ServiceAccount == c.MCPSA || c.Containers.ServiceAccount == "spotci-controller@"+c.Project+".iam.gserviceaccount.com" || c.Containers.ServiceAccount == "spotci-webhook@"+c.Project+".iam.gserviceaccount.com") {
 		return c, errors.New("container hosts require a distinct service account")
+	}
+	if c.Containers.Enabled && c.Containers.ManagedPool != nil && c.Containers.ServiceAccount != "spotci-container-host@"+c.Project+".iam.gserviceaccount.com" {
+		return c, errors.New("managed shared host requires its dedicated project service account")
 	}
 	if c.Mode == "controller" && (c.WorkerSA == "" || c.APISA == "" || c.AppID == "" || c.PrivateKeyFile == "" || c.RunnerGroupID <= 0) {
 		return c, errors.New("missing controller settings")
@@ -106,10 +181,24 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		containerCfg := cfg
 		containerCfg.Pool = managed.Name
 		containerCfg.Region = managed.Region
+		containerCfg.MaxCapacity = 1
 		s.containerProvider, err = NewGCP(ctx, containerCfg)
 		if err != nil {
 			return nil, err
 		}
+	}
+	if cfg.regionalEnabled() {
+		provider, err := NewRegionalGCP(cloud, cfg)
+		if err != nil {
+			return nil, err
+		}
+		s.provider = provider
+	} else if len(cfg.SizePools) > 0 {
+		provider, err := NewAdaptiveGCP(cloud, cfg.SizePools, cfg.DefaultSize, cfg.MaxCapacity)
+		if err != nil {
+			return nil, err
+		}
+		s.provider = provider
 	}
 	if cfg.Mode == "webhook" {
 		s.webhookSecret, err = os.ReadFile(cfg.WebhookSecretFile)
@@ -145,10 +234,15 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("GET /v1/doctor", s.readHandler(s.fleetHTTP))
 		mux.HandleFunc("GET "+contract.JobListPath, s.readHandler(s.jobsHTTP))
 		mux.HandleFunc("GET "+contract.JobsPath+"{id}/explain", s.readHandler(s.explainHTTP))
+		mux.HandleFunc("GET "+contract.JobsPath+"{id}/sizing", s.readHandler(s.sizingHTTP))
 		mux.HandleFunc("GET "+contract.RunnersPath, s.readHandler(s.runnersHTTP))
 		mux.HandleFunc("GET "+contract.RunnersPath+"/{id}", s.readHandler(s.runnersHTTP))
 		mux.HandleFunc("GET "+contract.PoolsPath, s.readHandler(s.poolsHTTP))
 		mux.HandleFunc("GET "+contract.PoolsPath+"/{id}", s.readHandler(s.poolsHTTP))
+		mux.HandleFunc("POST "+contract.OperationPreviewPath, s.previewHTTP)
+		mux.HandleFunc("POST "+contract.OperationCommitPath, s.commitHTTP)
+		mux.HandleFunc("GET "+contract.OperationsPath+"{id}", s.readHandler(s.operationHTTP))
+		mux.HandleFunc("GET "+contract.AuditPath, s.readHandler(s.auditHTTP))
 	}
 	return mux
 }
@@ -237,29 +331,38 @@ func (s *Server) jobHTTP(w http.ResponseWriter, r *http.Request) {
 	if job.Execution == nil {
 		job.Execution = initialExecution(job.Labels)
 	}
+	job.Outcome = jobOutcome(job)
+	if err := s.currentSizing(r.Context(), &job); err != nil {
+		fail(w, 503, "sizing unavailable")
+		return
+	}
 	writeJSON(w, job)
 }
 
 type githubJob struct {
-	ID          int64     `json:"id"`
-	RunID       int64     `json:"run_id"`
-	Attempt     int       `json:"run_attempt"`
-	HeadBranch  string    `json:"head_branch"`
-	HeadSHA     string    `json:"head_sha"`
-	Name        string    `json:"name"`
-	Status      string    `json:"status"`
-	Conclusion  string    `json:"conclusion"`
-	HTMLURL     string    `json:"html_url"`
-	RunnerID    int64     `json:"runner_id"`
-	RunnerName  string    `json:"runner_name"`
-	Labels      []string  `json:"labels"`
-	CreatedAt   time.Time `json:"created_at"`
-	StartedAt   time.Time `json:"started_at"`
-	CompletedAt time.Time `json:"completed_at"`
+	ID           int64     `json:"id"`
+	RunID        int64     `json:"run_id"`
+	Attempt      int       `json:"run_attempt"`
+	HeadBranch   string    `json:"head_branch"`
+	WorkflowName string    `json:"workflow_name"`
+	HeadSHA      string    `json:"head_sha"`
+	Name         string    `json:"name"`
+	Status       string    `json:"status"`
+	Conclusion   string    `json:"conclusion"`
+	HTMLURL      string    `json:"html_url"`
+	RunnerID     int64     `json:"runner_id"`
+	RunnerName   string    `json:"runner_name"`
+	Labels       []string  `json:"labels"`
+	CreatedAt    time.Time `json:"created_at"`
+	StartedAt    time.Time `json:"started_at"`
+	CompletedAt  time.Time `json:"completed_at"`
 }
 
 func (j githubJob) contract(installation int64, repository string) contract.Job {
-	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Ref: j.HeadBranch, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName, Labels: append([]string(nil), j.Labels...)}
+	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Ref: j.HeadBranch, Workflow: j.WorkflowName, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName, Labels: append([]string(nil), j.Labels...)}
+	if locations := requestedLocations(j.Labels); len(locations) > 0 {
+		job.Placement = &contract.JobPlacement{AllowedLocations: locations}
+	}
 	// Preserve GitHub's lifecycle timestamps across the webhook and API paths.
 	// A completed job can supply execution evidence even if its in-progress
 	// delivery was missed. A skipped or unassigned job does not establish a run.
@@ -423,6 +526,7 @@ func githubStageFacts(in contract.Job, at time.Time, source string) []contract.E
 }
 
 func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, source string) error {
+	s.cfg.normalizeJobLocations(&in)
 	facts := githubStageFacts(in, at, source)
 	return s.store.Update(ctx, func(st *state, j jobs) error {
 		in := in
@@ -460,8 +564,25 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			}
 			in.Events = old.Events
 			in.Execution = old.Execution
+			in.CancelRequested = old.CancelRequested
 			if len(in.Labels) == 0 {
 				in.Labels = old.Labels
+			}
+			in.Recovery = old.Recovery
+			in.Sizing = old.Sizing
+			if old.Placement != nil {
+				if in.Placement != nil && len(in.Placement.AllowedLocations) > 0 {
+					old.Placement.AllowedLocations = in.Placement.AllowedLocations
+				}
+				in.Placement = old.Placement
+			}
+			if in.WorkflowID == 0 {
+				in.WorkflowID = old.WorkflowID
+			}
+			in.WorkflowBlobSHA = old.WorkflowBlobSHA
+			in.WorkflowBlobChecked = old.WorkflowBlobChecked
+			if in.Workflow == "" {
+				in.Workflow = old.Workflow
 			}
 			in.InstanceID = old.InstanceID
 			in.Generation = old.Generation
@@ -497,11 +618,28 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			in.Events = mergeStage(in.Events, fact)
 		}
 		if in.RunnerName != "" && rank(in.Status) >= 2 {
+			var matching *worker
+			for _, wr := range st.Workers {
+				if wr.RunnerName == in.RunnerName {
+					matching = wr
+					break
+				}
+			}
 			if associateContainer(st, &in, at) {
-				// Container registrations are fenced to the selected host and slot generation.
-			} else if wr := st.Worker; wr != nil && wr.RunnerName == in.RunnerName {
-				if associateWorker(&in, wr) && in.Status == "completed" {
-					wr.Phase = "retire"
+				// Generation-bound container assignment.
+			} else if wr := matching; wr != nil {
+				if associateWorker(&in, wr) {
+					s.bindWorkerPlacement(&in, wr, at)
+					s.attachWorkerSizing(&in, wr, at)
+					if err := s.noteConcurrency(st, j, &in, at); err != nil {
+						return err
+					}
+					if in.Status == "completed" {
+						wr.Phase = "retire"
+						if wr.CompletedSeen.IsZero() {
+							wr.CompletedSeen = at
+						}
+					}
 				}
 			} else {
 				wr, err := j.GetWorker(in.RunnerName)
@@ -509,11 +647,22 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 					return err
 				}
 				if err == nil && associateWorker(&in, &wr) {
+					s.bindWorkerPlacement(&in, &wr, at)
+					if err := s.recordSizingObservation(j, &in, &wr, at); err != nil {
+						return err
+					}
 					if err := j.PutWorker(wr); err != nil {
 						return err
 					}
 				}
 			}
+		}
+		var cancelled bool
+		if err := j.GetMeta(cancelledRunKind, strconv.FormatInt(in.RunID, 10), &cancelled); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if cancelled {
+			in.CancelRequested = true
 		}
 		if in.Status == "completed" {
 			delete(st.Active, in.ID)
@@ -524,6 +673,9 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 	})
 }
 func associateWorker(job *contract.Job, wr *worker) bool {
+	if wr.Location != "" && !acceptsLocation(*job, wr.Location) {
+		return false
+	}
 	if wr.Assigned != 0 && wr.Assigned != job.ID {
 		return false
 	}

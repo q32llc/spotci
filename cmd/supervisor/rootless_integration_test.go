@@ -8,6 +8,7 @@ import (
 	"os/user"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -15,6 +16,22 @@ import (
 
 // Run only in a disposable Linux VM after installing the worker image's
 // rootless Docker packages and metadata isolation rules. No real credentials.
+type daemonTrace struct {
+	mu   sync.Mutex
+	data []byte
+}
+
+func (d *daemonTrace) Write(p []byte) (int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.data = append(d.data, p...)
+	if len(d.data) > 16384 {
+		d.data = append([]byte(nil), d.data[len(d.data)-16384:]...)
+	}
+	return len(p), nil
+}
+func (d *daemonTrace) String() string { d.mu.Lock(); defer d.mu.Unlock(); return string(d.data) }
+
 func TestRootlessDockerBuild(t *testing.T) {
 	if os.Getenv("SPOTCI_ROOTLESS_DOCKER_REAL") != "1" {
 		t.Skip("dedicated rootless Docker test VM required")
@@ -43,9 +60,10 @@ func TestRootlessDockerBuild(t *testing.T) {
 	if metadataResponse.StatusCode != 200 {
 		t.Fatal("root metadata fixture did not respond")
 	}
-	env, cleanup, err := rootlessDocker(ctx, account, uint32(uid), uint32(gid))
+	trace := &daemonTrace{}
+	env, cleanup, err := rootlessDockerWithLog(ctx, account, uint32(uid), uint32(gid), trace)
 	if err != nil || len(env) == 0 {
-		t.Fatalf("rootless Docker unavailable: %v", err)
+		t.Fatalf("rootless Docker unavailable: %v\nBounded synthetic daemon bootstrap trace:\n%s", err, trace.String())
 	}
 	defer cleanup()
 	run := func(input string, args ...string) string {

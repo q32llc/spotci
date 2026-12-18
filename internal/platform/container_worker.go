@@ -14,12 +14,13 @@ import (
 )
 
 type containerRegistration struct {
-	Identity   executor.Identity
-	JobID      int64
-	RunnerName string
-	RunnerID   int64
-	Seen       time.Time
-	Registered bool
+	Identity      executor.Identity
+	JobID         int64
+	RunnerName    string
+	RunnerID      int64
+	Seen          time.Time
+	Registered    bool
+	StopOperation string
 }
 
 func ensureContainerState(st *state) {
@@ -31,6 +32,9 @@ func ensureContainerState(st *state) {
 	}
 	if st.ContainerAbsent == nil {
 		st.ContainerAbsent = map[string]time.Time{}
+	}
+	if st.ContainerAbsentAssigned == nil {
+		st.ContainerAbsentAssigned = map[string]bool{}
 	}
 	if st.ContainerHostSeen == nil {
 		st.ContainerHostSeen = map[string]time.Time{}
@@ -136,13 +140,17 @@ func (s *Server) containerPoll(ctx context.Context, host ContainerHostConfig, kn
 	if err != nil {
 		return out, err
 	}
+	vmObserved, err := s.provider.Observe(ctx)
+	if err != nil {
+		return out, err
+	}
 	var selected *executor.Slot
 	var registration containerRegistration
 	var job contract.Job
 	var route ContainerRoute
 	now := s.now()
 	for _, candidate := range view.Active {
-		if candidate.Status != "queued" || candidate.Execution == nil || candidate.Execution.Mode != executor.Container || candidate.Execution.SlotID != "" {
+		if candidate.Status != "queued" || candidate.CancelRequested || candidate.Execution == nil || candidate.Execution.Mode != executor.Container || candidate.Execution.SlotID != "" {
 			continue
 		}
 		approved, ok := s.cfg.Containers.route(candidate)
@@ -154,14 +162,14 @@ func (s *Server) containerPoll(ctx context.Context, host ContainerHostConfig, kn
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
 			selected = nil
 			ensureContainerState(st)
-			if len(st.ContainerRegistrations) >= s.cfg.Containers.MaxSlots {
+			if st.Policy.Paused || len(st.ContainerRegistrations) >= s.cfg.Containers.MaxSlots || len(st.ContainerRegistrations)+max(vmObserved.Target, len(st.Workers)+len(st.Requests)+pendingWarmCount(st)) >= st.Policy.limit(now, s.hardLimit()) {
 				return nil
 			}
 			current, err := j.Get(candidate.ID)
 			if err != nil {
 				return err
 			}
-			if current.Status != "queued" || current.Execution == nil || current.Execution.Mode != executor.Container || current.Execution.SlotID != "" {
+			if current.Status != "queued" || current.CancelRequested || current.Execution == nil || current.Execution.Mode != executor.Container || current.Execution.SlotID != "" {
 				return nil
 			}
 			slot, created, err := st.ContainerLedger.Reserve(host.Host, workload, policy, now)
@@ -286,7 +294,7 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 			if !st.ContainerLedger.Started(identity, event.RuntimeID, now) && slot.RuntimeID != event.RuntimeID {
 				return errors.New("container runtime generation mismatch")
 			}
-			if job.Status == "completed" {
+			if job.Status == "completed" || job.CancelRequested {
 				st.ContainerLedger.Stop(identity, now)
 			} else {
 				out.Action = "wait"
@@ -296,7 +304,7 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 			if slot.RuntimeID != event.RuntimeID || slot.RuntimeID == "" {
 				return errors.New("container runtime generation mismatch")
 			}
-			if (job.Status == "completed" && job.Conclusion == "cancelled") || slot.Phase == executor.Stopping {
+			if job.CancelRequested || (job.Status == "completed" && job.Conclusion == "cancelled") || slot.Phase == executor.Stopping {
 				st.ContainerLedger.Stop(identity, now)
 			} else {
 				out.Action = "wait"
@@ -362,6 +370,11 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 				return err
 			}
 			job.Events = addEvent(job.Events, "retired", now, "controller", "Container workspace, network and runner removed")
+			if registration.StopOperation != "" {
+				if err := completeOperation(st, j, registration.StopOperation, "succeeded", "Selected container slot stopped and cleaned up", now); err != nil {
+					return err
+				}
+			}
 			// Preserve delayed GitHub assignment correlation without retaining
 			// the active slot ledger indefinitely in the pool entity.
 			wr := worker{InstanceID: host.ID, Name: host.InstanceName, Generation: int64(identity.Generation), RunnerName: registration.RunnerName, RunnerID: registration.RunnerID, Candidate: job.ID, Assigned: job.ID, Phase: "retire", Seen: now}
@@ -388,6 +401,7 @@ func associateContainer(st *state, job *contract.Job, now time.Time) bool {
 			continue
 		}
 		if registration.JobID != job.ID || (registration.RunnerID != 0 && job.RunnerID != 0 && registration.RunnerID != job.RunnerID) {
+			job.Events = addEvent(job.Events, "executor_scope_mismatch", now, "controller", "Unexpected GitHub assignment to restricted container route; slot stop requested")
 			st.ContainerLedger.Stop(registration.Identity, now)
 			return true
 		}
@@ -454,7 +468,7 @@ func (s *Server) reapMissingContainerSlots(ctx context.Context, host ContainerHo
 				return err
 			}
 			if job.Execution != nil && job.Execution.SlotID == r.Identity.Key() {
-				if slot.RuntimeID == "" && job.Status == "queued" {
+				if slot.RuntimeID == "" && job.Status == "queued" && !job.CancelRequested {
 					job.Execution.Mode = executor.VM
 					job.Execution.Reason = "Container claim was not delivered; using a disposable VM."
 					job.Execution.SlotID = ""
@@ -465,9 +479,17 @@ func (s *Server) reapMissingContainerSlots(ctx context.Context, host ContainerHo
 					job.Events = addEvent(job.Events, "loss_unknown", now, "controller", "Container slot absent from authenticated host inventory")
 				}
 			}
+			if r.StopOperation != "" {
+				if err := completeOperation(st, j, r.StopOperation, "succeeded", "Selected slot confirmed absent from authenticated host inventory", now); err != nil {
+					return err
+				}
+			}
 			delete(st.ContainerRegistrations, r.Identity.Key())
 			delete(st.ContainerLedger.Slots, r.Identity.Key())
 			delete(st.ContainerLedger.Jobs, r.Identity.JobKey)
+			if slot.RuntimeID != "" && job.Status == "in_progress" && job.RunnerName == r.RunnerName && !job.CancelRequested {
+				return s.recordContainerRecovery(st, j, job, r, now)
+			}
 			return j.Put(job)
 		}); err != nil {
 			return err
@@ -509,9 +531,18 @@ func (s *Server) reconcileContainerHost(ctx context.Context) error {
 	}
 	demand := false
 	for _, job := range view.Active {
-		if job.Status == "queued" && job.Execution != nil && job.Execution.Mode == executor.Container && job.Execution.SlotID == "" {
+		if job.Status == "queued" && !job.CancelRequested && !view.Policy.Paused && job.Execution != nil && job.Execution.Mode == executor.Container && job.Execution.SlotID == "" {
 			demand = true
 			break
+		}
+	}
+	if demand {
+		vm, err := s.provider.Observe(ctx)
+		if err != nil {
+			return err
+		}
+		if vm.Target+view.ContainerSlots >= view.Policy.limit(s.now(), s.hardLimit()) {
+			demand = false
 		}
 	}
 	active := false
@@ -597,20 +628,28 @@ func (s *Server) recoverAbsentContainerHosts(ctx context.Context, observed Obser
 	}
 	now := s.now()
 	lost := []containerRegistration{}
-	if err := s.store.Update(ctx, func(st *state, _ jobs) error {
+	if err := s.store.Update(ctx, func(st *state, j jobs) error {
 		ensureContainerState(st)
 		lost = nil
 		for _, registration := range st.ContainerRegistrations {
 			hostID := registration.Identity.HostID
 			if present[hostID] {
 				delete(st.ContainerAbsent, hostID)
+				delete(st.ContainerAbsentAssigned, registration.Identity.Key())
 				continue
 			}
 			// A group listing may lag during scaling; require persistent absence.
 			since := st.ContainerAbsent[hostID]
 			if since.IsZero() {
 				st.ContainerAbsent[hostID] = now
-				continue
+				since = now
+			}
+			if _, checked := st.ContainerAbsentAssigned[registration.Identity.Key()]; !checked {
+				job, err := j.Get(registration.JobID)
+				if err != nil {
+					return err
+				}
+				st.ContainerAbsentAssigned[registration.Identity.Key()] = job.Status == "in_progress" && job.RunnerName == registration.RunnerName && !job.CancelRequested
 			}
 			if now.Sub(since) >= 2*time.Minute {
 				lost = append(lost, registration)
@@ -640,7 +679,7 @@ func (s *Server) recoverAbsentContainerHosts(ctx context.Context, observed Obser
 				return err
 			}
 			if job.Execution != nil && job.Execution.SlotID == registration.Identity.Key() {
-				if slot.RuntimeID == "" && job.Status == "queued" {
+				if slot.RuntimeID == "" && job.Status == "queued" && !job.CancelRequested {
 					job.Execution.Mode = executor.VM
 					job.Execution.Reason = "Managed container host disappeared before starting the slot; using a disposable VM."
 					job.Execution.SlotID = ""
@@ -651,14 +690,33 @@ func (s *Server) recoverAbsentContainerHosts(ctx context.Context, observed Obser
 					job.Events = addEvent(job.Events, "loss_unknown", now, "controller", "Managed container host disappeared; recovery requires a new authorized job attempt")
 				}
 			}
+			if registration.StopOperation != "" {
+				if err := completeOperation(st, j, registration.StopOperation, "succeeded", "Selected container host confirmed absent", now); err != nil {
+					return err
+				}
+			}
 			delete(st.ContainerRegistrations, registration.Identity.Key())
 			delete(st.ContainerLedger.Slots, registration.Identity.Key())
 			delete(st.ContainerLedger.Jobs, registration.Identity.JobKey)
 			delete(st.ContainerAbsent, registration.Identity.HostID)
+			assigned := st.ContainerAbsentAssigned[registration.Identity.Key()]
+			delete(st.ContainerAbsentAssigned, registration.Identity.Key())
+			if assigned && !job.CancelRequested && job.Conclusion != "success" {
+				return s.recordContainerRecovery(st, j, job, registration, now)
+			}
 			return j.Put(job)
 		}); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (s *Server) recordContainerRecovery(st *state, j jobs, job contract.Job, registration containerRegistration, now time.Time) error {
+	job.Events = addEvent(job.Events, "worker_lost", now, "provider", "Assigned container slot disappeared after observed execution")
+	if err := j.Put(job); err != nil {
+		return err
+	}
+	rec := recoveryCandidate{JobID: job.ID, WorkerID: registration.Identity.HostID, Project: s.cfg.Project, RunID: job.RunID, Attempt: job.Attempt, DetectedAt: now, Status: "waiting"}
+	return recoveryEvent(st, j, rec, "recovery_waiting", "Waiting for GitHub to report a terminal job and run", now, false)
 }

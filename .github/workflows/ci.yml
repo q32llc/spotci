@@ -18,7 +18,7 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - run: go test -race ./... && go build ./...
+      - run: make test && go build ./...
   main:
     if: github.event_name == 'push'
     name: Core build on SpotCI via private relay

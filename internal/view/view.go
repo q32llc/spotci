@@ -25,18 +25,26 @@ type Loader func(context.Context, int64) (contract.Job, error)
 type Authorizer func(*http.Request) (string, error)
 
 type page struct {
-	Account     string
-	Project     string
-	Job         *contract.Job
-	Error       string
-	Summary     map[string]any
-	Explanation map[string]any
-	Connect     bool
-	Origin      string
-	MCPURL      string
-	History     map[string]any
-	Filters     url.Values
-	NextPage    string
+	Account                                    string
+	Project                                    string
+	Job                                        *contract.Job
+	Error                                      string
+	Summary                                    map[string]any
+	Explanation                                map[string]any
+	Connect                                    bool
+	Origin                                     string
+	MCPURL                                     string
+	History                                    map[string]any
+	Filters                                    url.Values
+	NextPage                                   string
+	Role                                       string
+	Operate                                    bool
+	OperationKind, OperationTarget, Generation string
+	Operation, Audit, Pool, Runner             map[string]any
+	PoolList, RunnerList                       map[string]any
+	Sizing                                     map[string]any
+	ConfiguredSizes                            []any
+	SelectedSize                               string
 }
 
 type Reader func(context.Context, string, url.Values) (map[string]any, error)
@@ -50,11 +58,26 @@ func NewOperations(load Loader, read Reader, auth Authorizer, project, origin st
 	if len(mcpURLs) > 0 {
 		remoteURL = mcpURLs[0]
 	}
+	return newOperatorOperations(load, read, auth, project, origin, remoteURL, OperatorAccess{})
+}
+
+func NewOperatorOperations(load Loader, read Reader, auth Authorizer, project, origin, remoteURL string, access OperatorAccess) http.Handler {
+	return newOperatorOperations(load, read, auth, project, origin, remoteURL, access)
+}
+
+func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, origin, remoteURL string, access OperatorAccess) http.Handler {
 	tmpl := template.Must(template.New("job.html").Funcs(template.FuncMap{
-		"status":  status,
-		"state":   state,
-		"label":   label,
-		"elapsed": elapsed,
+		"operationKinds": func() []string {
+			return contract.OperationKinds
+		},
+		"sizingNumber": sizingNumber,
+		"sizingCost":   sizingCost,
+		"sizingRate":   sizingRate,
+		"sizingCPU":    sizingCPU,
+		"status":       status,
+		"state":        state,
+		"label":        label,
+		"elapsed":      elapsed,
 		"stale": func(raw any) bool {
 			t, err := time.Parse(time.RFC3339Nano, fmt.Sprint(raw))
 			return err != nil || time.Since(t) > 30*time.Second
@@ -84,7 +107,7 @@ func NewOperations(load Loader, read Reader, auth Authorizer, project, origin st
 			http.Error(w, "Google identity required", http.StatusUnauthorized)
 			return
 		}
-		p := page{Account: account, Project: project, Origin: origin}
+		p := page{Account: account, Project: project, Origin: origin, Role: access.role(account)}
 		if read != nil {
 			p.Summary, err = read(r.Context(), "/v1/fleet", nil)
 			if err != nil {
@@ -132,11 +155,18 @@ func NewOperations(load Loader, read Reader, auth Authorizer, project, origin st
 	})
 	mux.HandleFunc("GET /jobs/{id}", func(w http.ResponseWriter, r *http.Request) {
 		job, account, code, message := loadJob(r)
-		p := page{Account: account, Project: project, Error: message}
+		p := page{Account: account, Project: project, Error: message, Role: access.role(account)}
 		if code == http.StatusOK {
 			p.Job = &job
+			p.Sizing = sizingMap(job.Sizing)
 			if read != nil {
 				p.Explanation, _ = read(r.Context(), "/v1/jobs/"+strconv.FormatInt(job.ID, 10)+"/explain", nil)
+				if summary, ok := p.Explanation["job"].(map[string]any); ok {
+					p.Sizing, _ = summary["sizing"].(map[string]any)
+				}
+				if p.Sizing == nil {
+					p.Sizing = sizingMap(job.Sizing)
+				}
 			}
 		}
 		render(w, p, code)
@@ -157,7 +187,7 @@ func NewOperations(load Loader, read Reader, auth Authorizer, project, origin st
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"account": account, "project": project, "installation_id": fleet["installation_id"], "role": "viewer", "scopes": []string{"spotci.read"}, "server_version": "0.2.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
+			return map[string]any{"account": account, "project": project, "installation_id": fleet["installation_id"], "role": access.role(account), "scopes": access.scopes(account), "server_version": "0.6.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
 		}
 		mux.HandleFunc("GET /connect", func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)
@@ -191,7 +221,7 @@ func NewOperations(load Loader, read Reader, auth Authorizer, project, origin st
 			}
 			render(w, p, 200)
 		})
-		for _, pattern := range []string{"/v1/fleet", "/v1/jobs", "/v1/jobs/{id}/explain", "/v1/runners", "/v1/runners/{id}", "/v1/pools", "/v1/pools/{id}", "/v1/whoami", "/v1/doctor"} {
+		for _, pattern := range []string{"/v1/fleet", "/v1/jobs", "/v1/jobs/{id}/explain", "/v1/jobs/{id}/sizing", "/v1/runners", "/v1/runners/{id}", "/v1/pools", "/v1/pools/{id}", "/v1/whoami", "/v1/doctor"} {
 			mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, r *http.Request) {
 				account, err := auth(r)
 				if err != nil {
@@ -219,6 +249,7 @@ func NewOperations(load Loader, read Reader, auth Authorizer, project, origin st
 			})
 		}
 	}
+	registerOperations(mux, auth, access, project, origin, render)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")

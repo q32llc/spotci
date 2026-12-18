@@ -17,12 +17,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/q32llc/spotci/internal/contract"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/idtoken"
 )
 
 const (
 	Scope           = "spotci.read"
+	WriteScope      = "spotci.write"
 	accessLifetime  = time.Hour
 	refreshLifetime = 180 * 24 * time.Hour
 	flowLifetime    = 10 * time.Minute
@@ -35,7 +37,7 @@ type Identity struct {
 
 type Config struct {
 	Origin, Project, GoogleClientID, GoogleClientSecret string
-	AllowedEmail                                        string
+	AllowedEmail, OperatorEmail                         string
 }
 
 type Server struct {
@@ -89,8 +91,54 @@ func randomToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
-func (s *Server) resource() string          { return s.config.Origin + "/mcp" }
-func (s *Server) allowed(email string) bool { return strings.EqualFold(s.config.AllowedEmail, email) }
+func (s *Server) resource() string { return s.config.Origin + "/mcp" }
+func (s *Server) role(email string) string {
+	if contract.EmailAllowed(s.config.OperatorEmail, email) {
+		return "operator"
+	}
+	if contract.EmailAllowed(s.config.AllowedEmail, email) {
+		return "viewer"
+	}
+	return ""
+}
+
+func normalizeScope(raw string) (string, bool) {
+	if raw == "" {
+		return Scope, true
+	}
+	read, write := false, false
+	for _, scope := range strings.Fields(raw) {
+		switch scope {
+		case Scope:
+			read = true
+		case WriteScope:
+			write = true
+		default:
+			return "", false
+		}
+	}
+	if !read {
+		return "", false
+	}
+	if write {
+		return Scope + " " + WriteScope, true
+	}
+	return Scope, true
+}
+
+func HasWrite(scope string) bool { return contains(strings.Fields(scope), WriteScope) }
+
+func (s *Server) allowedScope(email, scope string) bool {
+	role := s.role(email)
+	return role != "" && (!HasWrite(scope) || role == "operator")
+}
+
+func (s *Server) supportedScopes() []string {
+	if s.config.OperatorEmail == "" {
+		return []string{Scope}
+	}
+	return []string{Scope, WriteScope}
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -135,7 +183,7 @@ func (s *Server) resourceMetadata(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) serverMetadata(w http.ResponseWriter, _ *http.Request) {
 	o := s.config.Origin
-	jsonResponse(w, 200, map[string]any{"issuer": o, "authorization_endpoint": o + "/oauth/authorize", "token_endpoint": o + "/oauth/token", "registration_endpoint": o + "/oauth/register", "revocation_endpoint": o + "/oauth/revoke", "response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code", "refresh_token"}, "code_challenge_methods_supported": []string{"S256"}, "token_endpoint_auth_methods_supported": []string{"none"}, "revocation_endpoint_auth_methods_supported": []string{"none"}, "scopes_supported": []string{Scope}, "authorization_response_iss_parameter_supported": true})
+	jsonResponse(w, 200, map[string]any{"issuer": o, "authorization_endpoint": o + "/oauth/authorize", "token_endpoint": o + "/oauth/token", "registration_endpoint": o + "/oauth/register", "revocation_endpoint": o + "/oauth/revoke", "response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code", "refresh_token"}, "code_challenge_methods_supported": []string{"S256"}, "token_endpoint_auth_methods_supported": []string{"none"}, "revocation_endpoint_auth_methods_supported": []string{"none"}, "scopes_supported": s.supportedScopes(), "authorization_response_iss_parameter_supported": true})
 }
 
 func validRedirect(raw string) bool {
@@ -207,7 +255,8 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 400, "invalid_client")
 		return
 	}
-	if q.Get("response_type") != "code" || q.Get("code_challenge_method") != "S256" || !validChallenge(q.Get("code_challenge")) || !s.validResource(q.Get("resource")) || (q.Get("scope") != "" && q.Get("scope") != Scope) || len(q.Get("state")) > 2048 {
+	scope, validScope := normalizeScope(q.Get("scope"))
+	if q.Get("response_type") != "code" || q.Get("code_challenge_method") != "S256" || !validChallenge(q.Get("code_challenge")) || !s.validResource(q.Get("resource")) || !validScope || (HasWrite(scope) && s.config.OperatorEmail == "") || len(q.Get("state")) > 2048 {
 		oauthError(w, 400, "invalid_request")
 		return
 	}
@@ -227,7 +276,7 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	verifier := oauth2.GenerateVerifier()
-	flow := record{Kind: "google", ClientID: clientID, ClientName: client.ClientName, Redirect: redirect, Challenge: q.Get("code_challenge"), State: q.Get("state"), Resource: s.resource(), Scope: Scope, BrowserHash: hash(browser), GoogleVerifier: verifier, GoogleNonce: nonce, Expires: s.now().Add(flowLifetime)}
+	flow := record{Kind: "google", ClientID: clientID, ClientName: client.ClientName, Redirect: redirect, Challenge: q.Get("code_challenge"), State: q.Get("state"), Resource: s.resource(), Scope: scope, BrowserHash: hash(browser), GoogleVerifier: verifier, GoogleNonce: nonce, Expires: s.now().Add(flowLifetime)}
 	if err = s.store.Update(r.Context(), func(tx transaction) error { return tx.Put("google:"+state, flow) }); err != nil {
 		oauthError(w, 503, "temporarily_unavailable")
 		return
@@ -256,7 +305,7 @@ func (s *Server) takeFlow(r *http.Request, key, kind string) (record, error) {
 	return flow, err
 }
 
-var consentPage = template.Must(template.New("consent").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect to SpotCI</title><main><h1>Connect your agent to SpotCI</h1><p>Account: {{.Email}}</p><p>Installation: {{.Project}}</p><p>Client: {{.Client}}</p><p>Access: Read job status, timelines, fleet and runner information.</p><form method="post" action="/oauth/consent"><input type="hidden" name="intent" value="{{.Intent}}"><button name="decision" value="allow">Allow read access</button> <button name="decision" value="deny">Cancel</button></form></main></html>`))
+var consentPage = template.Must(template.New("consent").Parse(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Connect to SpotCI</title><main><h1>Connect your agent to SpotCI</h1><p>Account: {{.Email}}</p><p>Installation: {{.Project}}</p><p>Client: {{.Client}}</p><p>Access: Read job status, timelines, fleet and runner information.{{if .Write}} Operate the fleet, including scale, pause, resume, drain and cancel. Changes require preview and confirmation.{{end}}</p><form method="post" action="/oauth/consent"><input type="hidden" name="intent" value="{{.Intent}}"><button name="decision" value="allow">{{if .Write}}Allow read and operate access{{else}}Allow read access{{end}}</button> <button name="decision" value="deny">Cancel</button></form></main></html>`))
 
 func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
@@ -275,7 +324,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, err := s.verifyGoogle(r.Context(), token, flow.GoogleNonce)
-	if err != nil || !s.allowed(id.Email) {
+	if err != nil || !s.allowedScope(id.Email, flow.Scope) {
 		s.redirect(w, r, flow, "", "access_denied")
 		return
 	}
@@ -295,7 +344,10 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_ = consentPage.Execute(w, struct{ Email, Project, Client, Intent string }{id.Email, s.config.Project, flow.ClientName, intent})
+	_ = consentPage.Execute(w, struct {
+		Email, Project, Client, Intent string
+		Write                          bool
+	}{id.Email, s.config.Project, flow.ClientName, intent, HasWrite(flow.Scope)})
 }
 
 func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
@@ -309,7 +361,7 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1})
-	if r.PostForm.Get("decision") != "allow" || !s.allowed(flow.Email) {
+	if r.PostForm.Get("decision") != "allow" || !s.allowedScope(flow.Email, flow.Scope) {
 		s.redirect(w, r, flow, "", "access_denied")
 		return
 	}
@@ -354,7 +406,8 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	form := r.PostForm
-	if !s.validResource(form.Get("resource")) || (form.Get("scope") != "" && form.Get("scope") != Scope) {
+	requestedScope, validScope := normalizeScope(form.Get("scope"))
+	if !s.validResource(form.Get("resource")) || !validScope {
 		oauthError(w, 400, "invalid_target")
 		return
 	}
@@ -383,6 +436,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invalid := false
+	issuedScope := ""
 	err = s.store.Update(r.Context(), func(tx transaction) error {
 		invalid = false
 		var grant record
@@ -395,7 +449,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			grant = g
 			verifier := form.Get("code_verifier")
 			digest := sha256.Sum256([]byte(verifier))
-			if grant.Kind != "code" || grant.ClientID != clientID || grant.Redirect != form.Get("redirect_uri") || len(verifier) < 43 || len(verifier) > 128 || !constant(base64.RawURLEncoding.EncodeToString(digest[:]), grant.Challenge) || !s.now().Before(grant.Expires) || !s.allowed(grant.Email) {
+			if grant.Kind != "code" || grant.ClientID != clientID || grant.Redirect != form.Get("redirect_uri") || len(verifier) < 43 || len(verifier) > 128 || !constant(base64.RawURLEncoding.EncodeToString(digest[:]), grant.Challenge) || !s.now().Before(grant.Expires) || !s.allowedScope(grant.Email, grant.Scope) {
 				return errMissing
 			}
 			if e = tx.Delete(codeKey); e != nil {
@@ -415,7 +469,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			if e != nil {
 				return e
 			}
-			if grant.Revoked || !s.now().Before(grant.Expires) || !s.allowed(grant.Email) {
+			if grant.Revoked || !s.now().Before(grant.Expires) || !s.allowedScope(grant.Email, grant.Scope) {
 				return errMissing
 			}
 			if rr.Used {
@@ -431,7 +485,10 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		// All tokens remain bound to this client, resource and current email policy.
 		grant.Kind = "family"
 		grant.Resource = s.resource()
-		grant.Scope = Scope
+		if form.Get("scope") != "" && requestedScope != grant.Scope {
+			return errMissing
+		}
+		issuedScope = grant.Scope
 		grant.Expires = s.now().Add(refreshLifetime)
 		grant.Challenge = ""
 		grant.Redirect = ""
@@ -452,7 +509,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 503, "temporarily_unavailable")
 		return
 	}
-	jsonResponse(w, 200, map[string]any{"access_token": access, "token_type": "Bearer", "expires_in": int(accessLifetime.Seconds()), "refresh_token": refresh, "scope": Scope})
+	jsonResponse(w, 200, map[string]any{"access_token": access, "token_type": "Bearer", "expires_in": int(accessLifetime.Seconds()), "refresh_token": refresh, "scope": issuedScope})
 }
 
 func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
@@ -510,10 +567,10 @@ func (s *Server) authenticate(ctx context.Context, access string) (Identity, err
 		if e != nil {
 			return e
 		}
-		if g.Kind != "family" || g.Revoked || !s.now().Before(g.Expires) || g.Resource != s.resource() || g.Scope != Scope || !s.allowed(g.Email) {
+		if g.Kind != "family" || g.Revoked || !s.now().Before(g.Expires) || g.Resource != s.resource() || !s.allowedScope(g.Email, g.Scope) {
 			return errMissing
 		}
-		identity = Identity{Email: g.Email, Subject: g.Subject, Role: "viewer", Scope: g.Scope}
+		identity = Identity{Email: g.Email, Subject: g.Subject, Role: s.role(g.Email), Scope: g.Scope}
 		return nil
 	})
 	return identity, err

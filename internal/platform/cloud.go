@@ -15,14 +15,21 @@ import (
 )
 
 type Instance struct {
-	ID     string
-	Name   string
-	URL    string
-	Action string
+	ID                string
+	Name              string
+	URL               string
+	Action            string
+	PoolName          string
+	MachineType       string
+	Location          string
+	CapacityExhausted bool
 }
 type Observation struct {
-	Target    int
-	Instances []Instance
+	Target         int
+	Instances      []Instance
+	TargetBySize   map[string]int
+	TargetByPool   map[string]int
+	ExhaustedPools map[string]bool
 }
 type Provider interface {
 	Observe(context.Context) (Observation, error)
@@ -34,6 +41,7 @@ type Dispatcher interface{ Dispatch(context.Context) error }
 type GCP struct {
 	http                                             *http.Client
 	project, region, pool, queue, controller, taskSA string
+	maxCapacity                                      int
 }
 
 func NewGCP(ctx context.Context, cfg Config) (*GCP, error) {
@@ -41,7 +49,7 @@ func NewGCP(ctx context.Context, cfg Config) (*GCP, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &GCP{http: client, project: cfg.Project, region: cfg.Region, pool: cfg.Pool, queue: cfg.Queue, controller: cfg.ControllerURL, taskSA: cfg.TaskSA}, nil
+	return &GCP{http: client, project: cfg.Project, region: cfg.Region, pool: cfg.Pool, queue: cfg.Queue, controller: cfg.ControllerURL, taskSA: cfg.TaskSA, maxCapacity: cfg.MaxCapacity}, nil
 }
 func (g *GCP) group() string {
 	return fmt.Sprintf("https://compute.googleapis.com/compute/v1/projects/%s/regions/%s/instanceGroupManagers/%s", g.project, g.region, g.pool)
@@ -59,6 +67,13 @@ func (g *GCP) Observe(ctx context.Context) (Observation, error) {
 			Instance      string `json:"instance"`
 			ID            string `json:"id"`
 			CurrentAction string `json:"currentAction"`
+			LastAttempt   struct {
+				Errors struct {
+					Errors []struct {
+						Code string `json:"code"`
+					} `json:"errors"`
+				} `json:"errors"`
+			} `json:"lastAttempt"`
 		} `json:"managedInstances"`
 		NextPageToken string `json:"nextPageToken"`
 	}
@@ -88,12 +103,25 @@ func (g *GCP) Observe(ctx context.Context) (Observation, error) {
 			}
 			id = instance.ID
 		}
-		out.Instances = append(out.Instances, Instance{ID: id, Name: name, URL: m.Instance, Action: m.CurrentAction})
+		capacityExhausted := false
+		if id == "" {
+			for _, failure := range m.LastAttempt.Errors.Errors {
+				switch failure.Code {
+				case "ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS", "REGION_RESOURCE_POOL_EXHAUSTED", "REGION_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS":
+					capacityExhausted = true
+				}
+			}
+		}
+		out.Instances = append(out.Instances, Instance{ID: id, Name: name, URL: m.Instance, Action: m.CurrentAction, Location: g.region, CapacityExhausted: capacityExhausted})
 	}
 	return out, nil
 }
 func (g *GCP) Resize(ctx context.Context, n int) error {
-	if n < 0 || n > 1 {
+	limit := g.maxCapacity
+	if limit == 0 {
+		limit = 1
+	}
+	if n < 0 || n > limit {
 		return fmt.Errorf("capacity outside pilot bounds: %d", n)
 	}
 	return request(ctx, g.http, http.MethodPost, g.group()+"/resize?size="+strconv.Itoa(n), "", nil, nil)

@@ -1,4 +1,4 @@
-# Phase C1 self-host and outage evidence
+# Verify self-hosted builds and independent recovery
 
 Run the same demo from a checkout of the core or enterprise repository.
 The enterprise target uses a sibling core checkout by default. Set
@@ -14,7 +14,7 @@ The automatic public main check uses a separate private GitHub App installed
 on the private relay repository only, with repository Actions write and
 Metadata read permissions. Configure `SPOTCI_RELAY_CLIENT_ID` as a repository
 variable and `SPOTCI_RELAY_PRIVATE_KEY` as a repository secret in
-`q32llc/spotci`. The GitHub-hosted dispatcher mints and revokes a scoped
+the core build repository. The GitHub-hosted dispatcher mints and revokes a scoped
 installation token for each run. Private relay workers receive neither the
 App key nor the installation token.
 
@@ -32,8 +32,8 @@ the failed step and teardown.
 ```sh
 make demo-selfhost \
   CORE_SHA="$CORE_MAIN_SHA" ENTERPRISE_SHA="$ENTERPRISE_MAIN_SHA" \
-  PROJECT=spotci REGION=us-central1 GITHUB_REPOSITORY=q32llc/spotci-enterprise \
-  SPOTCI_URL="$CONSOLE_ORIGIN" GCLOUD=gcloud-erik \
+  PROJECT="$YOUR_CI_PROJECT" REGION=us-central1 GITHUB_REPOSITORY="$YOUR_PRIVATE_REPO" \
+  SPOTCI_URL="$CONSOLE_ORIGIN" GCLOUD=gcloud \
   RUN_RECOVERY_DRILL=1
 ```
 
@@ -44,8 +44,7 @@ and subsequent SpotCI relay, and runs a new isolated failing smoke fixture.
 Set `RECOVERY_CORE_SHA` if the previous recovery deployed another trusted core
 main SHA. All control-plane lookups use the authenticated CLI.
 
-Artifacts are written under `artifacts/selfhost-*` in the core checkout or
-the directory in `DEMO_ARTIFACTS`. They include private run and worker
+Choose a private evidence directory with `DEMO_ARTIFACTS`. They include private run and worker
 identifiers, event types and times, check conclusions, cleanup counts and
 outage observation times. Keep those artifacts within the pilot's private
 evidence store.
