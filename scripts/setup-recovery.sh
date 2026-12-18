@@ -8,7 +8,7 @@ if [[ "$GCLOUD" == *gcloud-erik && -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; 
   export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/gcloud-erik/application_default_credentials.json"
 fi
 export TF_IN_AUTOMATION=1 TF_INPUT=0
-"$GCLOUD" services enable sts.googleapis.com --project="$PROJECT" --quiet
+"$GCLOUD" services enable sts.googleapis.com cloudresourcemanager.googleapis.com cloudbilling.googleapis.com --project="$PROJECT" --quiet
 repository_id=$(gh api "repos/$GITHUB_REPOSITORY" --jq '.id | tostring')
 [[ $(gh api "repos/$GITHUB_REPOSITORY" --jq .private) == true ]] || { echo 'Recovery requires a private trusted repository' >&2; exit 1; }
 terraform -chdir=terraform/recovery init -input=false -reconfigure -backend-config="bucket=$PROJECT-spotci-tfstate" -backend-config=prefix=recovery
