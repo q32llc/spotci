@@ -22,3 +22,7 @@ demo-selfhost:
 
 demo-queue:
 	./scripts/demo-queue.sh
+
+.PHONY: demo-executors
+demo-executors:
+	./scripts/demo-executors.sh
