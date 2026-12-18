@@ -168,6 +168,8 @@ func (s *Server) bindWorkerPlacement(job *contract.Job, w *worker, now time.Time
 	}
 	detail := placementDetail(job, now)
 	detail.ActualLocation = location
+	detail.ActualPool = w.PoolName
+	detail.ActualGeneration = w.PlacementGeneration
 	if detail.RequestedLocation == "" {
 		detail.RequestedLocation = location
 	}

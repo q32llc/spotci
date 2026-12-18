@@ -10,9 +10,11 @@ type JobPlacement struct {
 	RequestedLocation  string    `json:"requested_location,omitempty"`
 	ActualLocation     string    `json:"actual_location,omitempty"`
 	Pool               string    `json:"pool,omitempty"`
+	ActualPool         string    `json:"actual_pool,omitempty"`
 	Rule               string    `json:"rule,omitempty"`
 	Reason             string    `json:"reason,omitempty"`
 	Generation         uint64    `json:"generation,omitempty"`
+	ActualGeneration   uint64    `json:"actual_generation,omitempty"`
 	ObservedAt         time.Time `json:"observed_at"`
 }
 

@@ -349,8 +349,8 @@ func toolResult(value map[string]any, err error) map[string]any {
 }
 
 func placementSchema() map[string]any {
-	fields := map[string]any{"allowed_locations": arrayOf("string"), "preferred_locations": arrayOf("string"), "generation": schema("integer")}
-	for _, name := range []string{"requested_location", "actual_location", "pool", "rule", "reason", "observed_at"} {
+	fields := map[string]any{"allowed_locations": arrayOf("string"), "preferred_locations": arrayOf("string"), "generation": schema("integer"), "actual_generation": schema("integer")}
+	for _, name := range []string{"requested_location", "actual_location", "pool", "actual_pool", "rule", "reason", "observed_at"} {
 		fields[name] = schema("string")
 	}
 	return objectSchema(fields)

@@ -45,8 +45,8 @@
 <dl><dt>Requested location</dt><dd>{{if .Job.Placement.RequestedLocation}}{{.Job.Placement.RequestedLocation}}{{else}}Waiting for capacity{{end}}</dd>
 <dt>Actual location</dt><dd>{{if .Job.Placement.ActualLocation}}{{.Job.Placement.ActualLocation}}{{else}}Assignment pending{{end}}</dd>
 <dt>Allowed locations</dt><dd>{{range .Job.Placement.AllowedLocations}}{{.}} {{else}}Any configured location{{end}}</dd>
-{{if .Job.Placement.Pool}}<dt>Worker pool</dt><dd>{{.Job.Placement.Pool}}</dd>{{end}}
-{{if .Job.Placement.Generation}}<dt>Allocation generation</dt><dd>{{.Job.Placement.Generation}}</dd>{{end}}
+{{if .Job.Placement.Pool}}<dt>Requested pool</dt><dd>{{.Job.Placement.Pool}}</dd>{{end}}{{if .Job.Placement.ActualPool}}<dt>Actual pool</dt><dd>{{.Job.Placement.ActualPool}}</dd>{{end}}
+{{if .Job.Placement.Generation}}<dt>Allocation generation</dt><dd>{{.Job.Placement.Generation}}</dd>{{end}}{{if and .Job.Placement.ActualGeneration (ne .Job.Placement.ActualGeneration .Job.Placement.Generation)}}<dt>Actual allocation generation</dt><dd>{{.Job.Placement.ActualGeneration}}</dd>{{end}}
 <dt>Observed</dt><dd>{{stamp .Job.Placement.ObservedAt}}</dd></dl>
 {{else}}<p class="muted">No regional placement observed yet.</p>{{end}}
 </section>
