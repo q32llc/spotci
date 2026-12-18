@@ -10,13 +10,19 @@ Execute this file in order. Start at the earliest outcome missing from the check
 4. Run regression checks, fix failures and ship the whole phase together. Commit directly to main where permitted. If branch rules require a PR, use one complete phase per PR with automatic checks and auto-merge where available. Keep scaffolding, schema changes and UI wiring in the same delivery. Proceed immediately to the next phase without a review pause.
 5. If an external dependency is unavailable, record the exact failing command and missing capability, continue independent work and retry when available. Never mark a blocked demo complete. Keep runtime permissions and customer consent intact.
 
-## C1 · Watch a real GitHub job run
+## C1 · Watch SpotCI build itself
 
 Deliver a working private-repo workflow using `runs-on: [self-hosted, spotci]`. From the GitHub job, open a branded SpotCI page showing queued, booting, running and finished with elapsed times. Show the dog mark, a clear result and a link back to GitHub.
 
 Build the minimum installable GCP stack with Terraform, a Go controller and supervisor, signed webhook admission, durable demand, reconciliation and single-use JIT workers. Start at zero, cap at one. Keep cloud SDK calls behind the operations actually needed. Protect the page with Google identity. Render real events from the same API consumed by CLI and MCP job lookup.
 
 **Run `make demo-job`.** Dispatch a real workflow, correlate the GitHub job with its VM and timeline, verify success and observe zero instances, disks attributable to the job and stale registrations after cleanup. Replay delivery, simulate lost dispatch and reject a wrong installation. Verify no duplicate capacity or leaked credentials.
+
+**Switch immediately after the first successful disposable job.** Before polishing the console or starting C2, run the core build and test suite on SpotCI for every trusted push to main. While the pilot admits only private repositories, use a trusted private workflow to fetch the exact public main commit and report its check back to that SHA. Verify the SHA against upstream main before execution. Keep dispatch and check-writing credentials off workers. Keep untrusted PRs on GitHub-hosted runners. Never execute fork code via a privileged trigger.
+
+**Run `make demo-selfhost`.** Prove that an ordinary main push automatically triggers the suite. Match the GitHub check, tested SHA, runner identity, SpotCI timeline and final cleanup. Exercise a failing test in an isolated fixture and verify a failed check. Keep an independent GitHub-hosted bootstrap workflow able to build and restore the controller and runner image with SpotCI offline. Demonstrate recovery and a subsequent green self-hosted build. Record the execution backend on each check so fallback cannot count as self-hosting.
+
+Use these runs as regression evidence for every later phase. Track queue wait, boot time, duration, failures and estimated cost per successful build. Reuse the measurements for C4.
 
 ## C2 · Ask an agent why a job is waiting
 
