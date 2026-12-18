@@ -1,4 +1,5 @@
 """Live C7 acceptance, using an explicitly reviewed private GitHub fixture."""
+from datetime import datetime
 import json
 import os
 import pathlib
@@ -440,7 +441,16 @@ def validate_scale():
         assert op["id"] == recorded["id"] and op["kind"] == "scale_pool"
         assert op["project"] == project and op["installation_id"] == installation_id
         assert op["target"] == api("/v1/fleet")["pool"]["id"] and op["limit"] == 2
-        assert op["status"] == "succeeded" and op["duration_seconds"] == 600
+        assert op["duration_seconds"] == 600
+        assert op["actor"] == recorded["actor"] and op["created_at"] == recorded["created_at"]
+        assert op["scale_expires_at"] == recorded["scale_expires_at"]
+    assert recorded["status"] == "succeeded"
+    assert observed["status"] in ("succeeded", "expired")
+    if observed["status"] == "expired":
+        expires = datetime.fromisoformat(observed["scale_expires_at"])
+        updated = datetime.fromisoformat(observed["updated_at"])
+        assert updated >= expires, "Temporary cap expired before its approved deadline"
+        assert api("/v1/fleet")["pool"]["limit"] == 1
 
 
 def finalized_jobs(target, neighbor):
