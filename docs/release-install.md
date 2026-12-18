@@ -4,7 +4,7 @@ SpotCI runs in your own Google Cloud project. Use a dedicated project with billi
 
 ## Verify the release
 
-Obtain the three release files (`manifest.json`, `manifest.sig` and `spotci.tar.gz`) from the official release publication. Obtain the verifier and Ed25519 public key independently through the trusted SpotCI source repository and confirm the SHA-256 fingerprint of the release key through the release publisher's authenticated announcement. Keep that fingerprint pinned in your deployment configuration. If the key rotates, verify the replacement fingerprint independently before accepting new releases.
+Obtain the three release files (`manifest.json`, `manifest.sig` and `spotci.tar.gz`) from the official release publication. Obtain `scripts/release.py`, `release-key.pem`, and `release-key.sha256` independently through the trusted SpotCI source repository and confirm the SHA-256 fingerprint of the release key through the release publisher's authenticated announcement. Keep that fingerprint pinned in your deployment configuration. If the key rotates, verify the replacement fingerprint independently before accepting new releases.
 
 With your trusted verifier and public key in the current directory, verify the release without running its contents:
 
