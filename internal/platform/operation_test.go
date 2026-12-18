@@ -146,7 +146,21 @@ func TestC3ScaleDrainExpiryAndReplay(t *testing.T) {
 	postOperation(t, s, contract.OperationCommitPath, s.cfg.OperatorEmail, contract.WriteScope, contract.OperationCommit{IntentID: op.ID, IdempotencyKey: "scale"}, 400)
 	before := d.calls
 	first := commit(t, s, op, "scale")
+	// A confirmation replay remains available even while reconciliation holds
+	// the provider lease, so an agent can recover from a lost response.
+	if err := s.store.Update(context.Background(), func(st *state, _ jobs) error {
+		st.Lease, st.LeaseUntil = "reconciler", now.Add(time.Minute)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	second := commit(t, s, op, "scale")
+	if err := s.store.Update(context.Background(), func(st *state, _ jobs) error {
+		st.Lease, st.LeaseUntil = "", time.Time{}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if first.Status != "succeeded" || first.ID != second.ID || d.calls != before+1 {
 		t.Fatalf("commit replay: %+v %+v dispatch=%d", first, second, d.calls-before)
 	}
