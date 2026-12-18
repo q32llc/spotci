@@ -51,7 +51,7 @@ python3 release.py install --bundle ./download \
 
 For the first project, Google Cloud may require OAuth consent setup through Cloud Console. Set `IAP_INITIAL_SETUP=1` if needed, complete Identity-Aware Proxy setup, then repeat the install without that setting. Use a new empty destination for each run. The console URL is printed with the deployment outputs.
 
-Run a workflow with `runs-on: [self-hosted, spotci]`; open the console to see the job timeline. Choose the executable under `bin/` that matches your operating system and architecture, and copy it to a location on your `PATH` named `spotci`. Set `SPOTCI_URL` to your console origin. For delegated access, set `OPERATOR_MEMBER` to the primary operator and use `ADDITIONAL_OPERATOR_MEMBERS` and `ADDITIONAL_VIEWER_MEMBERS` as JSON arrays of explicit Google user members. For example, `ADDITIONAL_OPERATOR_MEMBERS='["user:operator@example.com"]'`. Each user signs in using their own identity, and operation audit entries record that identity. See [job lookup and operator authentication](docs/job-lookup.md).
+Run a workflow with `runs-on: [self-hosted, spotci]`; open the console to see the job timeline. Choose the executable under `bin/` that matches your operating system and architecture, and copy it to a location on your `PATH` named `spotci`. Set `SPOTCI_URL` to your console origin. For delegated access, set `OPERATOR_MEMBER` to the primary operator and use `ADDITIONAL_OPERATOR_MEMBERS` and `ADDITIONAL_VIEWER_MEMBERS` as JSON arrays of explicit Google user members. For example, `ADDITIONAL_OPERATOR_MEMBERS='["user:operator@example.com"]'`. Each user signs in using their own identity, and operation audit entries record that identity. See [job lookup and operator authentication](job-lookup.md).
 
 ## Upgrade and rollback
 
@@ -94,7 +94,7 @@ Existing workflows can keep `runs-on: [self-hosted, spotci]`. To restrict a job 
 
 Use a release whose signed manifest includes both `container_host_image` and its immutable `container_host_image_id`. The release publisher can supply these when packaging with `--container-host-image` and `--container-host-image-id` or by staging a build manifest containing the verified pair. The image must be distinct from the disposable VM runner image. Installation checks the pinned numeric identity.
 
-Set `SPOTCI_CONTAINER_CONFIG` to the reviewed configuration described in [job executors](docs/executors.md), including the selected private repository, restricted runner group, exact approved reusable workflow and caller revision. Optional shared executor settings are retained across upgrade, rollback and uninstall; managed host groups and disks participate in the idle teardown check. By default, shared container execution is disabled.
+Set `SPOTCI_CONTAINER_CONFIG` to the reviewed configuration described in [job executors](executors.md), including the selected private repository, restricted runner group, exact approved reusable workflow and caller revision. Optional shared executor settings are retained across upgrade, rollback and uninstall; managed host groups and disks participate in the idle teardown check. By default, shared container execution is disabled.
 
 ### Reinstall after archive retention
 
