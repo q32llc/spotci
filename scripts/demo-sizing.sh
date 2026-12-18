@@ -7,7 +7,7 @@ request="sizing-$(date -u +%Y%m%d%H%M%S)-$RANDOM"
 checkout=$(pwd -P)
 output=${DEMO_ARTIFACTS:-/tmp/spotci-$request}
 export DEMO_REQUEST="$request" DEMO_ARTIFACTS="$(realpath -m "$output")"
-case "$DEMO_ARTIFACTS/" in "$checkout/"*|/home/erik/work/projects/spotci/core/*|/home/erik/work/projects/spotci/enterprise/*)
+case "$DEMO_ARTIFACTS/" in "$checkout/"*)
     echo 'DEMO_ARTIFACTS must be outside repository checkouts' >&2; exit 1 ;;
 esac
 mkdir -p "$DEMO_ARTIFACTS"

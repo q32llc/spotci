@@ -47,6 +47,37 @@ variable "enable_remote_mcp" {
 variable "machine_type" {
   type    = string
   default = "e2-standard-2"
+  validation {
+    condition     = contains(["e2-highcpu-2", "e2-standard-2", "e2-standard-4", "e2-standard-8", "e2-standard-16"], var.machine_type)
+    error_message = "Choose a supported immutable E2 worker shape."
+  }
+}
+variable "prewarm_budget_micros" {
+  description = "Monthly speculative USD allowance, in micro-USD. Zero disables prewarming."
+  type        = number
+  default     = 0
+  validation {
+    condition     = var.prewarm_budget_micros >= 0 && floor(var.prewarm_budget_micros) == var.prewarm_budget_micros && var.prewarm_budget_micros <= 9223372036854775807
+    error_message = "Set a nonnegative integer micro-USD budget."
+  }
+}
+variable "prewarm_minutes" {
+  description = "Maximum recurring-burst warm window in minutes."
+  type        = number
+  default     = 5
+  validation {
+    condition     = var.prewarm_minutes >= 0 && var.prewarm_minutes <= 30 && floor(var.prewarm_minutes) == var.prewarm_minutes
+    error_message = "Set an integer warm window from 0 to 30 minutes."
+  }
+}
+variable "size_rates" {
+  description = "Optional verified estimated per-shape total hourly cost overrides in micro-USD. Zero marks an unknown rate."
+  type        = map(number)
+  default     = {}
+  validation {
+    condition     = alltrue([for size, rate in var.size_rates : contains(["e2-highcpu-2", "e2-standard-2", "e2-standard-4", "e2-standard-8", "e2-standard-16"], size) && rate >= 0 && floor(rate) == rate && rate <= 9223372036854775807 / 3600])
+    error_message = "Provide supported shape names and nonnegative bounded integer micro-USD/hour rates."
+  }
 }
 provider "google" {
   project = var.project
@@ -63,25 +94,28 @@ locals {
   console_audience = "/projects/${local.project_number}/locations/${var.region}/services/spotci-console"
   accounts         = { for role in ["webhook", "controller", "worker", "tasks", "console", "mcp"] : role => "spotci-${role}@${var.project}.iam.gserviceaccount.com" }
   common_env = {
-    PROJECT_ID             = var.project
-    REGION                 = var.region
-    POOL_NAME              = "spotci-workers"
-    GITHUB_ORG             = var.github_org
-    GITHUB_REPOSITORY      = var.github_repository
-    GITHUB_APP_ID          = var.github_app_id
-    GITHUB_INSTALLATION_ID = var.github_installation_id
-    GITHUB_RUNNER_GROUP_ID = var.github_runner_group_id
-    CONTROLLER_URL         = local.controller_url
-    TASK_QUEUE             = "spotci-reconcile"
-    TASK_SERVICE_ACCOUNT   = local.accounts.tasks
-    WORKER_SERVICE_ACCOUNT = local.accounts.worker
-    API_SERVICE_ACCOUNT    = local.accounts.console
-    MCP_SERVICE_ACCOUNT    = var.enable_remote_mcp ? local.accounts.mcp : ""
-    SPOTCI_DEFAULT_SIZE    = var.machine_type
-    SPOTCI_SIZE_POOLS      = jsonencode(local.size_pools)
-    SPOTCI_OPERATOR_EMAIL  = trimprefix(var.operator_member, "user:")
-    SPOTCI_MAX_CAPACITY    = tostring(var.max_capacity)
-    HISTORY_BUCKET         = "${var.project}-spotci-history"
+    PROJECT_ID                   = var.project
+    REGION                       = var.region
+    POOL_NAME                    = "spotci-workers"
+    GITHUB_ORG                   = var.github_org
+    GITHUB_REPOSITORY            = var.github_repository
+    GITHUB_APP_ID                = var.github_app_id
+    GITHUB_INSTALLATION_ID       = var.github_installation_id
+    GITHUB_RUNNER_GROUP_ID       = var.github_runner_group_id
+    CONTROLLER_URL               = local.controller_url
+    TASK_QUEUE                   = "spotci-reconcile"
+    TASK_SERVICE_ACCOUNT         = local.accounts.tasks
+    WORKER_SERVICE_ACCOUNT       = local.accounts.worker
+    API_SERVICE_ACCOUNT          = local.accounts.console
+    MCP_SERVICE_ACCOUNT          = var.enable_remote_mcp ? local.accounts.mcp : ""
+    SPOTCI_DEFAULT_SIZE          = var.machine_type
+    SPOTCI_SIZE_POOLS            = jsonencode(local.size_pools)
+    SPOTCI_PREWARM_BUDGET_MICROS = tostring(var.prewarm_budget_micros)
+    SPOTCI_PREWARM_MINUTES       = tostring(var.prewarm_minutes)
+    SPOTCI_SIZE_RATES            = jsonencode(var.size_rates)
+    SPOTCI_OPERATOR_EMAIL        = trimprefix(var.operator_member, "user:")
+    SPOTCI_MAX_CAPACITY          = tostring(var.max_capacity)
+    HISTORY_BUCKET               = "${var.project}-spotci-history"
   }
 }
 

@@ -64,10 +64,10 @@ func (p Policy) validate() error {
 	seen := map[string]bool{}
 	var previous Size
 	for _, size := range p.Sizes {
-		if size.ID == "" || seen[size.ID] || size.VCPU < 1 || size.MemoryMiB < 1 || size.HourlyMicros < 1 || size.HourlyMicros > math.MaxInt64/3600 || size.MemoryMiB > math.MaxInt64/10 {
+		if size.ID == "" || seen[size.ID] || size.VCPU < 1 || size.MemoryMiB < 1 || size.HourlyMicros < 0 || size.HourlyMicros > math.MaxInt64/3600 || size.MemoryMiB > math.MaxInt64/10 {
 			return errors.New("invalid or duplicate size")
 		}
-		if previous.ID != "" && (size.VCPU < previous.VCPU || size.MemoryMiB < previous.MemoryMiB || size.HourlyMicros < previous.HourlyMicros || (size.VCPU == previous.VCPU && size.MemoryMiB == previous.MemoryMiB)) {
+		if previous.ID != "" && (size.VCPU < previous.VCPU || size.MemoryMiB < previous.MemoryMiB || size.HourlyMicros > 0 && previous.HourlyMicros > 0 && size.HourlyMicros < previous.HourlyMicros || (size.VCPU == previous.VCPU && size.MemoryMiB == previous.MemoryMiB)) {
 			return errors.New("sizes must increase in capacity and cost")
 		}
 		seen[size.ID] = true
@@ -125,7 +125,7 @@ func (o Observation) validate(p Policy) error {
 	default:
 		return errors.New("unknown outcome")
 	}
-	if o.Complete && (o.Duration < time.Millisecond || o.Concurrency < 1 || o.PeakMemoryMiB <= 0 || o.CostMicros <= 0) {
+	if o.Complete && (o.Duration < time.Millisecond || o.Concurrency < 1 || o.PeakMemoryMiB <= 0 || p.Sizes[p.index(o.Size)].HourlyMicros > 0 && o.CostMicros <= 0) {
 		return errors.New("complete observation requires duration, memory, concurrency and cost")
 	}
 	return nil
@@ -282,7 +282,7 @@ func Observe(p Policy, state *State, observation Observation) (Decision, error) 
 	}
 	if index > 0 && stable(recent) && evidence.MemoryFailures == 0 {
 		target := p.Sizes[index-1]
-		if evidence.PeakMemoryMiB <= target.MemoryMiB*7/10 && evidence.AverageCPUCores <= float64(target.VCPU)*0.65 && target.HourlyMicros < p.Sizes[index].HourlyMicros {
+		if evidence.PeakMemoryMiB <= target.MemoryMiB*7/10 && evidence.AverageCPUCores <= float64(target.VCPU)*0.65 && target.HourlyMicros > 0 && p.Sizes[index].HourlyMicros > 0 && target.HourlyMicros < p.Sizes[index].HourlyMicros {
 			previous := state.Selected
 			state.Previous = previous
 			state.Selected = target.ID
@@ -305,9 +305,10 @@ func recentObservations(state State) []Observation {
 		if observation.Sequence <= state.LearnAfter {
 			break
 		}
-		if observation.Size == state.Selected {
-			result = append(result, observation)
+		if observation.Size != state.Selected {
+			break
 		}
+		result = append(result, observation)
 	}
 	return result
 }

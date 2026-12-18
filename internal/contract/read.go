@@ -23,6 +23,9 @@ type JobSummary struct {
 	CancelRequested bool       `json:"cancel_requested,omitempty"`
 	Outcome         string     `json:"outcome,omitempty"`
 	Recovery        *Recovery  `json:"recovery,omitempty"`
+	Sizing          *JobSizing `json:"sizing,omitempty"`
+	WorkflowID      int64      `json:"workflow_id,omitempty"`
+	Workflow        string     `json:"workflow,omitempty"`
 	GitHubURL       string     `json:"github_url"`
 	RunnerID        int64      `json:"runner_id,omitempty"`
 	RunnerName      string     `json:"runner_name,omitempty"`
@@ -38,33 +41,40 @@ type JobSummary struct {
 }
 
 type Pool struct {
-	ID               string     `json:"id"`
-	Limit            int        `json:"limit"`
-	BaseLimit        int        `json:"base_limit"`
-	HardLimit        int        `json:"hard_limit"`
-	Paused           bool       `json:"paused"`
-	Version          int64      `json:"version"`
-	ScaleExpiresAt   *time.Time `json:"scale_expires_at,omitempty"`
-	Running          int        `json:"running"`
-	Queued           int        `json:"queued"`
-	WorkerCount      int        `json:"worker_count"`
-	ObservedAt       time.Time  `json:"observed_at"`
-	SourceObservedAt *time.Time `json:"source_observed_at,omitempty"`
-	ConsoleURL       string     `json:"console_url"`
+	ID                        string       `json:"id"`
+	Limit                     int          `json:"limit"`
+	BaseLimit                 int          `json:"base_limit"`
+	DefaultSize               string       `json:"default_size,omitempty"`
+	ConfiguredSizes           []SizingSize `json:"configured_sizes,omitempty"`
+	SpeculativeBudgetMicros   int64        `json:"speculative_budget_micros"`
+	SpeculativeReservedMicros int64        `json:"speculative_reserved_micros"`
+	WarmWorkers               int          `json:"warm_workers"`
+	HardLimit                 int          `json:"hard_limit"`
+	Paused                    bool         `json:"paused"`
+	Version                   int64        `json:"version"`
+	ScaleExpiresAt            *time.Time   `json:"scale_expires_at,omitempty"`
+	Running                   int          `json:"running"`
+	Queued                    int          `json:"queued"`
+	WorkerCount               int          `json:"worker_count"`
+	ObservedAt                time.Time    `json:"observed_at"`
+	SourceObservedAt          *time.Time   `json:"source_observed_at,omitempty"`
+	ConsoleURL                string       `json:"console_url"`
 }
 
 type Runner struct {
-	ID         string    `json:"id"`
-	Name       string    `json:"name"`
-	InstanceID string    `json:"instance_id"`
-	Generation int64     `json:"generation"`
-	Phase      string    `json:"phase"`
-	Draining   bool      `json:"draining"`
-	JobID      int64     `json:"job_id,omitempty"`
-	ObservedAt time.Time `json:"observed_at"`
-	Pool       string    `json:"pool"`
-	Events     []Event   `json:"events"`
-	ConsoleURL string    `json:"console_url"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	InstanceID  string    `json:"instance_id"`
+	Generation  int64     `json:"generation"`
+	Phase       string    `json:"phase"`
+	Draining    bool      `json:"draining"`
+	MachineType string    `json:"machine_type,omitempty"`
+	WorkerPool  string    `json:"worker_pool,omitempty"`
+	JobID       int64     `json:"job_id,omitempty"`
+	ObservedAt  time.Time `json:"observed_at"`
+	Pool        string    `json:"pool"`
+	Events      []Event   `json:"events"`
+	ConsoleURL  string    `json:"console_url"`
 }
 
 type Explanation struct {

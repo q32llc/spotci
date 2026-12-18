@@ -84,7 +84,28 @@ func (s *Server) validatePreview(req contract.OperationPreview) error {
 	if !slices.Contains(contract.OperationKinds, req.Kind) || req.Target == "" || len(req.Target) > 256 {
 		return errInvalid
 	}
+	if !sizingOperation(req.Kind) && req.Size != "" {
+		return errInvalid
+	}
 	switch req.Kind {
+	case contract.PinSize, contract.UndoSize, contract.AutoSize:
+		if !s.cfg.sizingEnabled() {
+			return ErrNotFound
+		}
+		if req.Limit != 0 || req.DurationSeconds != 0 || req.Generation != 0 {
+			return errInvalid
+		}
+		id, err := strconv.ParseInt(req.Target, 10, 64)
+		if err != nil || id <= 0 {
+			return errInvalid
+		}
+		if req.Kind == contract.PinSize {
+			if _, _, ok := s.cfg.shape(req.Size); !ok {
+				return errInvalid
+			}
+		} else if req.Size != "" {
+			return errInvalid
+		}
 	case contract.ScalePool:
 		if req.Target != s.cfg.Pool {
 			return ErrNotFound
@@ -133,10 +154,37 @@ func (s *Server) runForOperation(ctx context.Context, req contract.OperationPrev
 	jobs, err := a.RunJobs(ctx, id, run.Attempt)
 	return run, jobs, err
 }
-func operationTarget(st *state, j jobs, req contract.OperationPreview, run runObservation, siblings []contract.Job) (string, []int64, error) {
+func (s *Server) operationTarget(st *state, j jobs, req contract.OperationPreview, run runObservation, siblings []contract.Job) (string, []int64, error) {
 	affected := []int64{}
 	var parts []string
 	switch req.Kind {
+	case contract.PinSize, contract.UndoSize, contract.AutoSize:
+		_, state, err := s.sizingTarget(j, req)
+		if err != nil {
+			return "", nil, err
+		}
+		parts = append(parts, fmt.Sprintf("%s:%d", state.Policy.WorkloadKey, state.Revision))
+		for id := range st.Active {
+			job, err := j.Get(id)
+			if err != nil {
+				return "", nil, err
+			}
+			if job.Status != "queued" || job.CancelRequested {
+				continue
+			}
+			if _, reserved := st.Requests[id]; reserved {
+				continue
+			}
+			workload, err := workloadFor(job)
+			if err != nil {
+				continue
+			}
+			key, _ := workload.Key()
+			if key == state.Policy.WorkloadKey {
+				affected = append(affected, id)
+				parts = append(parts, fmt.Sprint(id))
+			}
+		}
 	case contract.ScalePool, contract.PausePool, contract.ResumePool:
 		parts = append(parts, fmt.Sprint(st.Policy.Version))
 		for id := range st.Active {
@@ -188,6 +236,12 @@ func operationTarget(st *state, j jobs, req contract.OperationPreview, run runOb
 }
 func previewMessage(req contract.OperationPreview) string {
 	switch req.Kind {
+	case contract.PinSize:
+		return "Pin the size for future allocations of this workload. Existing reservations and running workers continue."
+	case contract.UndoSize:
+		return "Restore the previous size for future allocations of this workload."
+	case contract.AutoSize:
+		return "Restore automatic sizing for future allocations; fresh evidence is required."
 	case contract.ScalePool:
 		return fmt.Sprintf("Temporarily set capacity limit to %d for %d seconds. Running workers continue.", req.Limit, req.DurationSeconds)
 	case contract.PausePool:
@@ -214,11 +268,19 @@ func (s *Server) previewOperation(ctx context.Context, actor string, req contrac
 		if st.ObservedAt.IsZero() || now.Sub(st.ObservedAt) > 2*time.Minute {
 			return errConflict
 		}
-		fingerprint, affected, err := operationTarget(st, j, req, run, siblings)
+		fingerprint, affected, err := s.operationTarget(st, j, req, run, siblings)
 		if err != nil {
 			return err
 		}
 		out = contract.Operation{OperationPreview: req, ID: randomOwner(), Actor: actor, Project: s.cfg.Project, InstallationID: s.cfg.InstallationID, Status: "previewed", CreatedAt: now, ExpiresAt: now.Add(2 * time.Minute), UpdatedAt: now, AffectedJobs: affected, Message: previewMessage(req), Version: st.Policy.Version}
+		if sizingOperation(req.Kind) {
+			decision, version, err := s.previewSizing(j, req)
+			if err != nil {
+				return err
+			}
+			out.SizingDecision = decision
+			out.Version = version
+		}
 		return saveOperation(j, operationRecord{Operation: out, Fingerprint: fingerprint, RunAttempt: run.Attempt})
 	})
 	return out, err
@@ -268,7 +330,7 @@ func (s *Server) commitOperation(ctx context.Context, actor string, req contract
 			if !now.Before(rec.Operation.ExpiresAt) || rec.Operation.Status != "previewed" || st.ObservedAt.IsZero() || now.Sub(st.ObservedAt) > 2*time.Minute {
 				return errConflict
 			}
-			signature, _, err := operationTarget(st, j, rec.Operation.OperationPreview, run, siblings)
+			signature, _, err := s.operationTarget(st, j, rec.Operation.OperationPreview, run, siblings)
 			if err != nil {
 				return errConflict
 			}
@@ -279,6 +341,13 @@ func (s *Server) commitOperation(ctx context.Context, actor string, req contract
 			rec.Operation.UpdatedAt = now
 			rec.Operation.Status = "succeeded"
 			switch rec.Operation.Kind {
+			case contract.PinSize, contract.UndoSize, contract.AutoSize:
+				decision, err := s.commitSizing(j, rec.Operation.OperationPreview)
+				if err != nil {
+					return err
+				}
+				rec.Operation.SizingDecision = decision
+				rec.Operation.Message = decision.Reason
 			case contract.ScalePool:
 				if st.Policy.ScaleOperation != "" {
 					if err := completeOperation(st, j, st.Policy.ScaleOperation, "expired", "Temporary scale replaced", now); err != nil {

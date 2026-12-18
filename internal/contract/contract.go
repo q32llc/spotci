@@ -33,6 +33,9 @@ type Job struct {
 	CancelRequested bool       `json:"cancel_requested,omitempty"`
 	Outcome         string     `json:"outcome,omitempty"`
 	Recovery        *Recovery  `json:"recovery,omitempty"`
+	Sizing          *JobSizing `json:"sizing,omitempty"`
+	WorkflowID      int64      `json:"workflow_id,omitempty"`
+	Workflow        string     `json:"workflow,omitempty"`
 	GitHubURL       string     `json:"github_url"`
 	RunnerID        int64      `json:"runner_id,omitempty"`
 	RunnerName      string     `json:"runner_name,omitempty"`

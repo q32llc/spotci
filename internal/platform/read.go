@@ -26,7 +26,7 @@ func summarize(job contract.Job, pool string, now time.Time) contract.JobSummary
 	out := contract.JobSummary{
 		ID: job.ID, InstallationID: job.InstallationID, Repository: job.Repository, RunID: job.RunID,
 		Attempt: job.Attempt, SHA: job.SHA, Ref: job.Ref, Name: job.Name, Status: job.Status,
-		Conclusion: job.Conclusion, CancelRequested: job.CancelRequested, Outcome: jobOutcome(job), Recovery: job.Recovery, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
+		Conclusion: job.Conclusion, CancelRequested: job.CancelRequested, Outcome: jobOutcome(job), Recovery: job.Recovery, Sizing: job.Sizing, WorkflowID: job.WorkflowID, Workflow: job.Workflow, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
 		RunnerName: job.RunnerName, InstanceID: job.InstanceID, Generation: job.Generation,
 		Pool: pool, ObservedAt: job.ObservedAt, ConsoleURL: fmt.Sprintf("/jobs/%d", job.ID),
 	}
@@ -55,6 +55,17 @@ func summarize(job contract.Job, pool string, now time.Time) contract.JobSummary
 
 func (s *Server) describePool(v poolView, now time.Time) contract.Pool {
 	p := contract.Pool{ID: s.cfg.Pool, Limit: v.Policy.limit(now, s.hardLimit()), BaseLimit: 1, HardLimit: s.hardLimit(), Paused: v.Policy.Paused, Version: v.Policy.Version, ScaleExpiresAt: nonzeroTime(v.Policy.ScaleExpiresAt), ObservedAt: now, SourceObservedAt: nonzeroTime(v.ObservedAt), ConsoleURL: "/pools/" + url.PathEscape(s.cfg.Pool)}
+	if s.cfg.sizingEnabled() {
+		p.DefaultSize = s.cfg.DefaultSize
+		p.ConfiguredSizes = s.cfg.sizingPolicy().Sizes
+		p.SpeculativeBudgetMicros = s.cfg.PrewarmBudgetMicros
+		p.SpeculativeReservedMicros = v.WarmReservedMicros
+		for _, w := range v.Workers {
+			if w.Phase == "warm" {
+				p.WarmWorkers++
+			}
+		}
+	}
 	for _, j := range v.Active {
 		switch j.Status {
 		case "queued":
@@ -80,7 +91,7 @@ func describeRunner(w *worker, pool string) contract.Runner {
 		job = w.Candidate
 	}
 	return contract.Runner{ID: runnerID(w), Name: w.RunnerName, InstanceID: w.InstanceID, Generation: w.Generation,
-		Phase: w.Phase, Draining: w.DrainOperation != "", JobID: job, ObservedAt: w.Seen, Pool: pool, Events: append([]contract.Event{}, w.Events...),
+		Phase: w.Phase, MachineType: w.Size, WorkerPool: w.PoolName, Draining: w.DrainOperation != "", JobID: job, ObservedAt: w.Seen, Pool: pool, Events: append([]contract.Event{}, w.Events...),
 		ConsoleURL: "/runners/" + url.PathEscape(runnerID(w)),
 	}
 }
@@ -352,6 +363,10 @@ func (s *Server) explainHTTP(w http.ResponseWriter, r *http.Request) {
 			job = active
 			break
 		}
+	}
+	if err := s.currentSizing(r.Context(), &job); err != nil {
+		fail(w, 503, "sizing unavailable")
+		return
 	}
 	writeJSON(w, s.explain(job, v, s.now().UTC()))
 }

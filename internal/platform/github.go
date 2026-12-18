@@ -173,6 +173,9 @@ func (a *GitHubApp) Job(ctx context.Context, id int64) (contract.Job, error) {
 // Run operations are isolated from worker registration. Ordinary read and
 // runner requests continue to use the original least-privilege token.
 type runObservation struct {
+	WorkflowID int64  `json:"workflow_id"`
+	HeadSHA    string `json:"head_sha"`
+	Path       string `json:"path"`
 	ID         int64  `json:"id"`
 	Attempt    int    `json:"run_attempt"`
 	Status     string `json:"status"`

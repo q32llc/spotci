@@ -52,6 +52,9 @@ make bootstrap PROJECT=my-ci-project REGION=us-central1 ZONE=us-central1-a \
 
 The bootstrap tests the revision, builds a digest-pinned service image and immutable runner image, applies Terraform, checks Cloud Run readiness and saves a release manifest in the project state bucket. The first IAP configuration in a project outside a Google Cloud organization may require initial OAuth setup through Cloud Console. Use `IAP_INITIAL_SETUP=1` on the first bootstrap to deploy the IAM-private console, then enable IAP through Cloud Console and rerun bootstrap normally. Create a project-owned Google Web OAuth client, configure the IAP redirect URI `https://iap.googleapis.com/v1/oauth/clientIds/CLIENT_ID:handleRedirect`, and add `http://127.0.0.1:8765/callback` for local operator login. Configure IAP with the client ID and secret through [Google's custom OAuth client setup](https://cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run). Keep the client secret in a protected local file and IAP configuration. Use the printed console URL for job lookup.
 
+Adaptive sizing starts from the default E2 shape and learns from completed worker measurements. All worker groups start at zero. Optional installation inputs are `MACHINE_TYPE` (default `e2-standard-2`), `SPOTCI_PREWARM_BUDGET_MICROS` (monthly speculative allowance, default zero), and `SPOTCI_PREWARM_MINUTES` (maximum warm window, default five when enabled). Estimated Iowa Spot worker rates include the boot disk and external IPv4 address. For other regions or updated rates, set `SPOTCI_SIZE_RATES` to a JSON map of verified shape names and total hourly micro-USD estimates. Unknown rates disable cost-driven downsizing and warm allocations. Actual charges vary.
+
+
 Run a workflow with the label:
 
 ```yaml

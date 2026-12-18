@@ -97,6 +97,9 @@ func (p *SizeProvider) ResizePlan(ctx context.Context, targets map[string]int) e
 		}
 		target := targets[size]
 		if target < ob.Target {
+			if len(ob.Instances) > 0 {
+				return errors.New("cannot resize down a nonempty worker group; delete an identified idle worker first")
+			}
 			reductions = append(reductions, struct {
 				size   string
 				target int

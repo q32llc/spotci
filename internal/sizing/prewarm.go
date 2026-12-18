@@ -152,6 +152,9 @@ func PlanPrewarm(p Policy, state State, history BurstHistory, budget *Budget, de
 		selected = state.Pinned
 	}
 	size := p.Sizes[p.index(selected)]
+	if size.HourlyMicros <= 0 {
+		return prewarmNo("unknown_rate", "No rate estimate is configured for this allocation."), nil
+	}
 	seconds := int64(math.Ceil(predicted.Sub(now).Seconds()))
 	// Integer USD micro-units rounded upward to avoid speculative overspend.
 	cost := (size.HourlyMicros*seconds + 3599) / 3600

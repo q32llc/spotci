@@ -30,6 +30,9 @@ func (s *Datastore) metaKey(kind, key string) *datastore.Key {
 }
 func (j *transactionJobs) GetMeta(kind, key string, dst any) error {
 	if data, ok := j.metadata[metaID(kind, key)]; ok {
+		if data == nil {
+			return ErrNotFound
+		}
 		return json.Unmarshal(data, dst)
 	}
 	var r record
@@ -146,6 +149,54 @@ func (s *MemoryStore) ListAudit(_ context.Context, f auditFilter, limit int, bef
 	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
 	if len(out) > limit {
 		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (j *transactionJobs) DeleteMeta(kind, key string) error {
+	j.metadata[metaID(kind, key)] = nil
+	return nil
+}
+func (j memoryJobs) DeleteMeta(kind, key string) error { delete(j.Meta, metaID(kind, key)); return nil }
+
+func (s *Datastore) WarmCandidates(ctx context.Context, from, until time.Time, limit int) ([]string, error) {
+	key := func(t time.Time) *datastore.Key {
+		return s.metaKey(warmCandidateKind, fmt.Sprintf("%020d", t.UnixNano()))
+	}
+	query := datastore.NewQuery(warmCandidateKind).Ancestor(s.poolKey()).Order("__key__").
+		FilterField("__key__", ">=", key(from)).FilterField("__key__", "<", key(until)).Limit(limit)
+	var records []record
+	if _, err := s.client.GetAll(ctx, query, &records); err != nil {
+		return nil, err
+	}
+	out := make([]string, len(records))
+	for i, r := range records {
+		if err := json.Unmarshal(r.Data, &out[i]); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+func (s *MemoryStore) WarmCandidates(_ context.Context, from, until time.Time, limit int) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	lower, upper := fmt.Sprintf("%020d", from.UnixNano()), fmt.Sprintf("%020d", until.UnixNano())
+	var keys []string
+	for id := range s.records.Meta {
+		kind, key := splitMeta(id)
+		if kind == warmCandidateKind && key >= lower && key < upper {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	if len(keys) > limit {
+		keys = keys[:limit]
+	}
+	out := make([]string, len(keys))
+	for i, key := range keys {
+		if err := s.records.GetMeta(warmCandidateKind, key, &out[i]); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
