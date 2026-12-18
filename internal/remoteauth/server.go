@@ -12,12 +12,15 @@ import (
 	"fmt"
 	"html/template"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/q32llc/spotci/internal/contract"
+	"golang.org/x/net/idna"
 	"golang.org/x/oauth2"
 	"google.golang.org/api/idtoken"
 )
@@ -157,7 +160,7 @@ func (s *Server) Handler() http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+		w.Header().Set("Content-Security-Policy", contentSecurityPolicy(""))
 		if origin := r.Header.Get("Origin"); origin != "" && origin != s.config.Origin {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
 			return
@@ -186,15 +189,54 @@ func (s *Server) serverMetadata(w http.ResponseWriter, _ *http.Request) {
 	jsonResponse(w, 200, map[string]any{"issuer": o, "authorization_endpoint": o + "/oauth/authorize", "token_endpoint": o + "/oauth/token", "registration_endpoint": o + "/oauth/register", "revocation_endpoint": o + "/oauth/revoke", "response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code", "refresh_token"}, "code_challenge_methods_supported": []string{"S256"}, "token_endpoint_auth_methods_supported": []string{"none"}, "revocation_endpoint_auth_methods_supported": []string{"none"}, "scopes_supported": s.supportedScopes(), "authorization_response_iss_parameter_supported": true})
 }
 
-func validRedirect(raw string) bool {
+// redirectOrigin returns a CSP host source derived only from the validated
+// registered redirect. Never interpolate a raw redirect URL into a header.
+func redirectOrigin(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || u.Opaque != "" {
-		return false
+		return "", false
 	}
-	if u.Scheme == "https" {
-		return true
+	host := u.Hostname()
+	if u.Scheme != "https" && !(u.Scheme == "http" && (host == "127.0.0.1" || host == "::1" || host == "localhost")) {
+		return "", false
 	}
-	return u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "[::1]" || u.Hostname() == "::1" || u.Hostname() == "localhost")
+	if ip := net.ParseIP(host); ip != nil {
+		if strings.Contains(host, ":") {
+			host = "[" + ip.String() + "]"
+		}
+	} else {
+		host, err = idna.Lookup.ToASCII(host)
+		if err != nil || host == "" {
+			return "", false
+		}
+		// A CSP host source is limited to literal ASCII hostname characters.
+		for _, c := range host {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-') {
+				return "", false
+			}
+		}
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", false
+		}
+		host += ":" + strconv.Itoa(n)
+	}
+	return u.Scheme + "://" + host, true
+}
+
+func validRedirect(raw string) bool {
+	_, ok := redirectOrigin(raw)
+	return ok
+}
+
+func contentSecurityPolicy(redirect string) string {
+	formAction := "'self'"
+	if redirect != "" {
+		formAction += " " + redirect
+	}
+	return "default-src 'none'; form-action " + formAction + "; frame-ancestors 'none'; base-uri 'none'"
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
@@ -328,6 +370,13 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		s.redirect(w, r, flow, "", "access_denied")
 		return
 	}
+	// Chromium also applies form-action to the OAuth redirect following
+	// form submission. Permit its exact registered origin on this page only.
+	redirect, ok := redirectOrigin(flow.Redirect)
+	if !ok {
+		oauthError(w, 400, "invalid_redirect_uri")
+		return
+	}
 	flow.Kind = "consent"
 	flow.Email = id.Email
 	flow.Subject = id.Subject
@@ -347,6 +396,7 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 	// as null. The consent form needs the real same-origin value, while its
 	// Google callback URL contains sensitive query parameters.
 	w.Header().Set("Referrer-Policy", "strict-origin")
+	w.Header().Set("Content-Security-Policy", contentSecurityPolicy(redirect))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_ = consentPage.Execute(w, struct {
 		Email, Project, Client, Intent string

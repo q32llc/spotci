@@ -213,6 +213,9 @@ func TestConsentNavigationOriginAndReferrer(t *testing.T) {
 	if response.Code != 200 || response.Header().Get("Referrer-Policy") != "strict-origin" {
 		t.Fatalf("consent page status=%d referrer policy=%q", response.Code, response.Header().Get("Referrer-Policy"))
 	}
+	if got := response.Header().Get("Content-Security-Policy"); got != "default-src 'none'; form-action 'self' http://127.0.0.1:1234; frame-ancestors 'none'; base-uri 'none'" {
+		t.Fatalf("consent CSP does not allow exactly the registered redirect origin: %q", got)
+	}
 	match := regexp.MustCompile(`name="intent" value="([^"]+)"`).FindStringSubmatch(response.Body.String())
 	if len(match) != 2 {
 		t.Fatal("consent form did not contain a bound intent")
@@ -236,7 +239,7 @@ func TestConsentNavigationOriginAndReferrer(t *testing.T) {
 		t.Fatalf("wrong browser accepted: %d", w.Code)
 	}
 	response = post(origin, browser)
-	if response.Code != 302 || response.Header().Get("Referrer-Policy") != "no-referrer" {
+	if response.Code != 302 || response.Header().Get("Referrer-Policy") != "no-referrer" || response.Header().Get("Content-Security-Policy") != contentSecurityPolicy("") {
 		t.Fatalf("valid consent failed: status=%d referrer=%q", response.Code, response.Header().Get("Referrer-Policy"))
 	}
 	redirect, err := url.Parse(response.Header().Get("Location"))
@@ -245,5 +248,36 @@ func TestConsentNavigationOriginAndReferrer(t *testing.T) {
 	}
 	if w := post(origin, browser); w.Code != 400 {
 		t.Fatalf("replayed consent accepted: %d", w.Code)
+	}
+}
+
+func TestRedirectOriginForConsentPolicy(t *testing.T) {
+	for redirect, expected := range map[string]string{
+		"https://client.example.org:8443/oauth/callback?ignored=example%3B%20form-action%20%2A": "https://client.example.org:8443",
+		"https://client.example.org/oauth/callback":                                             "https://client.example.org",
+		"http://127.0.0.1:8768/callback":                                                        "http://127.0.0.1:8768",
+		"http://localhost:8768/callback":                                                        "http://localhost:8768",
+		"http://[::1]:8768/callback":                                                            "http://[::1]:8768",
+		"https://bücher.example/path":                                                           "https://xn--bcher-kva.example",
+	} {
+		got, ok := redirectOrigin(redirect)
+		if !ok || got != expected {
+			t.Errorf("redirect origin for %q: got %q, expected %q", redirect, got, expected)
+		}
+	}
+	for _, raw := range []string{
+		"https://*.example.org/callback",
+		"https://example.org:*/callback",
+		"https://example.org:99999/callback",
+		"https://example.org:0/callback",
+		"https://example.org;form-action/callback",
+		"https://example.org%0d%0a/callback",
+		"https://example.org/path#fragment",
+		"https://user@example.org/callback",
+		"http://example.org/callback",
+	} {
+		if _, ok := redirectOrigin(raw); ok || validRedirect(raw) {
+			t.Errorf("invalid CSP redirect accepted: %q", raw)
+		}
 	}
 }
