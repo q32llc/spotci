@@ -69,7 +69,7 @@ class ReleaseTests(unittest.TestCase):
         for name in ('LICENSE', 'spotci.png', 'SPEC.md', 'AGENTS.md', 'README.md', 'docs/job-lookup.md',
                      'docs/release-install.md', 'docs/agent/README.md', 'docs/agent/SKILL.md', 'docs/agent/manifest.json', 'scripts/bootstrap.sh', 'scripts/register-github-app.py',
                      'scripts/setup-recovery.sh', 'scripts/teardown.sh', 'scripts/runtime-settings.sh', 'terraform/foundation/main.tf',
-                     'terraform/runtime/main.tf', 'terraform/recovery/main.tf', 'docs/selfhost-demo.md', 'artifacts/result.json'):
+                     'terraform/runtime/main.tf', 'terraform/runtime/.terraform.lock.hcl', 'terraform/recovery/main.tf', 'docs/selfhost-demo.md', 'artifacts/result.json'):
             path = repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
@@ -90,9 +90,36 @@ class ReleaseTests(unittest.TestCase):
         release.verify(self.bundle, self.pub, release.fingerprint(self.pub))
         with tarfile.open(self.bundle / release.ARCHIVE) as archive:
             names = archive.getnames()
-            self.assertTrue({'README.md', 'bin/spotci-linux-amd64', 'terraform/runtime/main.tf', 'docs/agent/manifest.json', 'scripts/runtime-settings.sh'}.issubset(names))
+            self.assertTrue({'README.md', 'bin/spotci-linux-amd64', 'terraform/runtime/main.tf', 'terraform/runtime/.terraform.lock.hcl', 'docs/agent/manifest.json', 'scripts/runtime-settings.sh'}.issubset(names))
             self.assertTrue({'SPEC.md', 'AGENTS.md', 'docs/selfhost-demo.md', 'artifacts/result.json'}.isdisjoint(names))
             self.assertEqual(archive.extractfile('README.md').read(), b'docs/release-install.md')
+            for member in archive.getmembers():
+                self.assertEqual((member.uid, member.gid, member.uname, member.gname), (0, 0, '', ''))
+        with self.assertRaisesRegex(ValueError, 'empty release staging'):
+            release.package(args)
+
+    def test_image_sanitizer_rejects_extra_account_and_scrubs_state(self):
+        image = self.root / 'image'
+        def write(path, content):
+            target = image / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content)
+        sanitizer = release.ROOT / 'image/sanitize.sh'
+        passwd = 'root:x:0:0:root:/root:/bin/bash\nubuntu:x:1000:1000::/home/ubuntu:/bin/bash\nspotci-runner:x:1001:1001::/home/spotci-runner:/bin/bash\n'
+        write('etc/passwd', passwd + 'unexpected:x:1002:1002::/home/unexpected:/bin/bash\n')
+        files = ['root/.ssh/authorized_keys', 'home/ubuntu/.ssh/key', 'home/spotci-runner/.bash_history',
+                 'etc/ssh/ssh_host_rsa_key', 'etc/oslogin_passwd.cache.bin', 'var/google-users.d/local',
+                 'var/google-sudoers.d/local']
+        for name in files:
+            write(name, 'fixture')
+        write('var/google-users.d/README', 'packaged file')
+        with self.assertRaises(subprocess.CalledProcessError):
+            release.run('bash', str(sanitizer), str(image), stderr=subprocess.DEVNULL)
+        self.assertTrue((image / files[0]).is_file())
+        write('etc/passwd', passwd)
+        release.run('bash', str(sanitizer), str(image))
+        self.assertTrue(all(not (image / name).exists() for name in files))
+        self.assertTrue((image / 'var/google-users.d/README').is_file())
 
 if __name__ == '__main__':
     unittest.main()

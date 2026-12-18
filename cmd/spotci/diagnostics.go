@@ -28,8 +28,9 @@ func (a diagnosticAPI) ReadJob(ctx context.Context, scope diagnostics.Scope) (co
 	if err != nil {
 		return contract.Job{}, errors.New("could not identify selected installation")
 	}
-	installation, ok := identity["installation_id"].(float64)
-	if !ok || installation != float64(scope.InstallationID) || identity["project"] != scope.Project || scope.Pool != "spotci-workers" {
+	installation, ok := identity["installation_id"].(json.Number)
+	installationID, parseErr := installation.Int64()
+	if !ok || parseErr != nil || installationID != scope.InstallationID || identity["project"] != scope.Project || scope.Pool != "spotci-workers" {
 		return contract.Job{}, errors.New("API installation does not match selected project and installation ID")
 	}
 	return a.api.Get(ctx, scope.JobID)

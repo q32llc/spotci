@@ -43,7 +43,7 @@ The publisher must grant public read access to the signed service image and runn
 ```sh
 ZONE=us-central1-a GITHUB_ORG=my-org GITHUB_REPOSITORY=my-org/private-repo \
 GITHUB_APP_ID=123 GITHUB_INSTALLATION_ID=456 GITHUB_RUNNER_GROUP_ID=789 \
-VIEWER_MEMBER=user:operator@example.com \
+OPERATOR_MEMBER=user:operator@example.com VIEWER_MEMBER=user:operator@example.com \
 python3 release.py install --bundle ./download \
   --public-key release-key.pem --fingerprint "$SPOTCI_RELEASE_KEY_FINGERPRINT" \
   --project my-ci-project --region us-central1 --destination ./spotci-installed
