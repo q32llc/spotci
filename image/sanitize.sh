@@ -24,6 +24,8 @@ for home in "$base"/root "$base"/home/*; do
     find "$home" -xdev -name .ssh -prune -exec rm -rf -- {} +
     find "$home" -xdev -type f \( -name authorized_keys -o -name authorized_keys2 -o -name .bash_history -o -name .zsh_history \) -delete
 done
+# Account utilities retain previous versions which can contain deleted users.
+rm -f "$base"/etc/{passwd-,shadow-,group-,gshadow-,subuid-,subgid-}
 rm -f "$base"/etc/ssh/ssh_host_* "$base"/etc/oslogin_passwd.cache* "$base"/etc/oslogin_group.cache*
 rm -rf "$base"/var/lib/google/google_users "$base"/var/lib/google/google_accounts_daemon "$base"/var/cache/google-oslogin
 for directory in "$base"/var/google-users.d "$base"/var/google-sudoers.d; do
