@@ -187,7 +187,7 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 			if err != nil {
 				return nil, err
 			}
-			return map[string]any{"account": account, "project": project, "installation_id": fleet["installation_id"], "role": access.role(account), "scopes": access.scopes(account), "server_version": "0.4.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
+			return map[string]any{"account": account, "project": project, "installation_id": fleet["installation_id"], "role": access.role(account), "scopes": access.scopes(account), "server_version": "0.6.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
 		}
 		mux.HandleFunc("GET /connect", func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)

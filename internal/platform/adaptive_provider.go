@@ -12,10 +12,11 @@ import (
 // SizeProvider aggregates zero-idle, immutable machine-size groups under the
 // same capacity ceiling. Workers already running keep their machine type.
 type SizeProvider struct {
-	groups      map[string]Provider
-	poolNames   map[string]string
-	defaultSize string
-	hardLimit   int
+	groups                  map[string]Provider
+	poolNames               map[string]string
+	defaultSize             string
+	hardLimit               int
+	allowFailedPlaceholders bool
 }
 
 func newSizeProvider(groups map[string]Provider, poolNames map[string]string, defaultSize string, hardLimit int) (*SizeProvider, error) {
@@ -97,8 +98,10 @@ func (p *SizeProvider) ResizePlan(ctx context.Context, targets map[string]int) e
 		}
 		target := targets[size]
 		if target < ob.Target {
-			if len(ob.Instances) > 0 {
-				return errors.New("cannot resize down a nonempty worker group; delete an identified idle worker first")
+			for _, instance := range ob.Instances {
+				if !p.allowFailedPlaceholders || instance.ID != "" || !instance.CapacityExhausted {
+					return errors.New("cannot resize down a nonempty worker group; delete an identified idle worker first")
+				}
 			}
 			reductions = append(reductions, struct {
 				size   string
@@ -121,6 +124,11 @@ func (p *SizeProvider) ResizePlan(ctx context.Context, targets map[string]int) e
 		ob, err := p.Observe(ctx)
 		if err != nil {
 			return err
+		}
+		for group, target := range ob.TargetBySize {
+			if target > targets[group] {
+				return errors.New("worker target reduction still in progress")
+			}
 		}
 		counts := map[string]int{}
 		for _, instance := range ob.Instances {

@@ -106,6 +106,7 @@ fi
 setup_tf terraform/runtime runtime
 runtime_args=(-var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
 runtime_args+=(-var="operator_member=${OPERATOR_MEMBER:-}" -var="max_capacity=${MAX_CAPACITY:-2}")
+runtime_args+=(-var="secondary_region=${SECONDARY_REGION:-}" -var="secondary_zone=${SECONDARY_ZONE:-}" -var="primary_region_limit=${PRIMARY_REGION_LIMIT:-0}" -var="secondary_region_limit=${SECONDARY_REGION_LIMIT:-0}")
 size_rates=${SPOTCI_SIZE_RATES:-'{}'}
 runtime_args+=(-var="machine_type=${MACHINE_TYPE:-e2-standard-2}" -var="prewarm_budget_micros=${SPOTCI_PREWARM_BUDGET_MICROS:-0}" -var="prewarm_minutes=${SPOTCI_PREWARM_MINUTES:-5}" -var="size_rates=$size_rates")
 if [[ ${IAP_INITIAL_SETUP:-0} == 1 ]]; then

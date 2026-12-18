@@ -33,7 +33,7 @@ func (r reader) Read(ctx context.Context, path string, query url.Values) (map[st
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"account": r.identity.Email, "project": r.project, "installation_id": fleet["installation_id"], "role": r.identity.Role, "scopes": strings.Fields(r.identity.Scope), "server_version": "0.4.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
+		return map[string]any{"account": r.identity.Email, "project": r.project, "installation_id": fleet["installation_id"], "role": r.identity.Role, "scopes": strings.Fields(r.identity.Scope), "server_version": "0.6.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
 	}
 	return r.api.Read(ctx, path, query)
 }

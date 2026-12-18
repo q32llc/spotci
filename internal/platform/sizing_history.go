@@ -20,15 +20,19 @@ const sizingKind = "SpotCIWorkloadSizing"
 var errWorkloadIdentity = errors.New("workload identity unavailable")
 
 type workloadSizing struct {
-	Revision        int64
-	PolicySignature string
-	Policy          sizing.State
-	Bursts          sizing.BurstHistory
-	WarmIndexKey    string
+	Revision         int64
+	PolicySignature  string
+	AllowedLocations []string
+	Policy           sizing.State
+	Bursts           sizing.BurstHistory
+	WarmIndexKey     string
 }
 
 func workloadFor(job contract.Job) (sizing.Workload, error) {
 	w := sizing.Workload{SchemaVersion: sizing.SchemaVersion, Repository: job.Repository, Workflow: fmt.Sprintf("workflow:%d", job.WorkflowID), Job: job.Name, Variant: "linux-x64-vm/commit:" + job.SHA}
+	if locations := allowedLocations(job); len(locations) > 0 {
+		w.Variant += "/locations:" + strings.Join(locations, ",")
+	}
 	if job.WorkflowID <= 0 || strings.TrimSpace(job.SHA) == "" || job.Name == "" || job.Repository == "" {
 		return w, errWorkloadIdentity
 	}
@@ -60,7 +64,7 @@ func (s *Server) loadSizing(j jobs, job contract.Job) (workloadSizing, error) {
 		if err != nil {
 			return out, err
 		}
-		out = workloadSizing{Revision: 1, PolicySignature: signature, Policy: state, Bursts: sizing.BurstHistory{WorkloadKey: key}}
+		out = workloadSizing{Revision: 1, PolicySignature: signature, Policy: state, Bursts: sizing.BurstHistory{WorkloadKey: key}, AllowedLocations: allowedLocations(job)}
 		return out, j.PutMeta(sizingKind, key, out)
 	}
 	if err != nil {

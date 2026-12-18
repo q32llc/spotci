@@ -15,17 +15,21 @@ import (
 )
 
 type Instance struct {
-	ID          string
-	Name        string
-	URL         string
-	Action      string
-	PoolName    string
-	MachineType string
+	ID                string
+	Name              string
+	URL               string
+	Action            string
+	PoolName          string
+	MachineType       string
+	Location          string
+	CapacityExhausted bool
 }
 type Observation struct {
-	Target       int
-	Instances    []Instance
-	TargetBySize map[string]int
+	Target         int
+	Instances      []Instance
+	TargetBySize   map[string]int
+	TargetByPool   map[string]int
+	ExhaustedPools map[string]bool
 }
 type Provider interface {
 	Observe(context.Context) (Observation, error)
@@ -63,6 +67,13 @@ func (g *GCP) Observe(ctx context.Context) (Observation, error) {
 			Instance      string `json:"instance"`
 			ID            string `json:"id"`
 			CurrentAction string `json:"currentAction"`
+			LastAttempt   struct {
+				Errors struct {
+					Errors []struct {
+						Code string `json:"code"`
+					} `json:"errors"`
+				} `json:"errors"`
+			} `json:"lastAttempt"`
 		} `json:"managedInstances"`
 		NextPageToken string `json:"nextPageToken"`
 	}
@@ -92,7 +103,16 @@ func (g *GCP) Observe(ctx context.Context) (Observation, error) {
 			}
 			id = instance.ID
 		}
-		out.Instances = append(out.Instances, Instance{ID: id, Name: name, URL: m.Instance, Action: m.CurrentAction})
+		capacityExhausted := false
+		if id == "" {
+			for _, failure := range m.LastAttempt.Errors.Errors {
+				switch failure.Code {
+				case "ZONE_RESOURCE_POOL_EXHAUSTED", "ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS", "REGION_RESOURCE_POOL_EXHAUSTED", "REGION_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS":
+					capacityExhausted = true
+				}
+			}
+		}
+		out.Instances = append(out.Instances, Instance{ID: id, Name: name, URL: m.Instance, Action: m.CurrentAction, Location: g.region, CapacityExhausted: capacityExhausted})
 	}
 	return out, nil
 }

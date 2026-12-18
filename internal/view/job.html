@@ -39,6 +39,17 @@
 {{range .Explanation.missing}}<p class="notice">{{.}}</p>{{end}}
 {{else}}<p class="muted">Explanation unavailable.</p>{{end}}
 </section>
+<section class="card" id="placement"><h2>Regional placement</h2>
+{{if .Job.Placement}}
+{{if .Job.Placement.Reason}}<p><strong>{{.Job.Placement.Reason}}</strong></p>{{end}}
+<dl><dt>Requested location</dt><dd>{{if .Job.Placement.RequestedLocation}}{{.Job.Placement.RequestedLocation}}{{else}}Waiting for capacity{{end}}</dd>
+<dt>Actual location</dt><dd>{{if .Job.Placement.ActualLocation}}{{.Job.Placement.ActualLocation}}{{else}}Assignment pending{{end}}</dd>
+<dt>Allowed locations</dt><dd>{{range .Job.Placement.AllowedLocations}}{{.}} {{else}}Any configured location{{end}}</dd>
+{{if .Job.Placement.Pool}}<dt>Worker pool</dt><dd>{{.Job.Placement.Pool}}</dd>{{end}}
+{{if .Job.Placement.Generation}}<dt>Allocation generation</dt><dd>{{.Job.Placement.Generation}}</dd>{{end}}
+<dt>Observed</dt><dd>{{stamp .Job.Placement.ObservedAt}}</dd></dl>
+{{else}}<p class="muted">No regional placement observed yet.</p>{{end}}
+</section>
 <section class="card" id="sizing">
 <h2>Worker sizing</h2>
 {{if .Sizing}}
@@ -149,13 +160,13 @@
 <div class="trail"><a href="/">Overview</a> / Pool</div><h1>Pool {{.Pool.id}}</h1>
 <section class="card"><dl>
 <dt>Limit</dt><dd>{{.Pool.limit}}</dd><dt>Base limit</dt><dd>{{.Pool.base_limit}}</dd><dt>Hard limit</dt><dd>{{.Pool.hard_limit}}</dd><dt>State</dt><dd>{{if .Pool.paused}}Paused{{else}}Open{{end}}</dd><dt>Running</dt><dd>{{.Pool.running}}</dd><dt>Queued</dt><dd>{{.Pool.queued}}</dd><dt>Default worker size</dt><dd>{{if .Pool.default_size}}{{.Pool.default_size}}{{else}}Not observed{{end}}</dd><dt>Temporary scale expiry</dt><dd>{{if .Pool.scale_expires_at}}{{.Pool.scale_expires_at}}{{else}}None{{end}}</dd>
-</dl>{{if .Pool.configured_sizes}}<h2>Configured worker sizes</h2><ul>{{range .Pool.configured_sizes}}<li>{{.id}} · {{.vcpu}} vCPU · {{.memory_mib}} MiB · {{sizingRate .hourly_micros}}/hour estimated</li>{{end}}</ul>{{end}}{{if and (eq .Role "operator") (not (stale .Pool.observed_at))}}
+</dl>{{if .Pool.locations}}<h2>Locations</h2><ul class="locations">{{range .Pool.locations}}<li><strong>{{.location}}</strong> · {{.worker_count}} workers / {{.limit}} slots{{if .pending}} · {{.pending}} pending{{end}}<small>{{if .available}}Available{{else}}⚠ {{.reason}}{{end}}</small></li>{{end}}</ul>{{end}}{{if .Pool.configured_sizes}}<h2>Configured worker sizes</h2><ul>{{range .Pool.configured_sizes}}<li>{{.id}} · {{.vcpu}} vCPU · {{.memory_mib}} MiB · {{sizingRate .hourly_micros}}/hour estimated</li>{{end}}</ul>{{end}}{{if and (eq .Role "operator") (not (stale .Pool.observed_at))}}
 <a class="button secondary" data-fresh-action href="/operate?kind=scale_pool&amp;target={{.Pool.id}}">Preview temporary scale</a>
 {{if .Pool.paused}}<a class="button secondary" data-fresh-action href="/operate?kind=resume_pool&amp;target={{.Pool.id}}">Preview resume</a>{{else}}<a class="button secondary" data-fresh-action href="/operate?kind=pause_pool&amp;target={{.Pool.id}}">Preview pause</a>{{end}}{{end}}
 <p><a href="/audit">Audit history</a></p></section>
 {{else if .Runner}}
 <div class="trail"><a href="/">Overview</a> / Runner</div><h1>Runner {{.Runner.id}}</h1>
-<section class="card"><dl><dt>Generation</dt><dd>{{.Runner.generation}}</dd>{{if .Runner.machine_type}}<dt>Machine type</dt><dd>{{.Runner.machine_type}}</dd>{{end}}{{if .Runner.worker_pool}}<dt>Worker pool</dt><dd>{{.Runner.worker_pool}}</dd>{{end}}<dt>State</dt><dd>{{label .Runner.phase}}</dd><dt>Pool</dt><dd><a href="/pools/{{.Runner.pool}}">{{.Runner.pool}}</a></dd><dt>Assigned job</dt><dd>{{if .Runner.job_id}}<a href="/jobs/{{.Runner.job_id}}">{{.Runner.job_id}}</a>{{else}}None observed{{end}}</dd></dl>
+<section class="card"><dl><dt>Generation</dt><dd>{{.Runner.generation}}</dd>{{if .Runner.machine_type}}<dt>Machine type</dt><dd>{{.Runner.machine_type}}</dd>{{end}}{{if .Runner.worker_pool}}<dt>Worker pool</dt><dd>{{.Runner.worker_pool}}</dd>{{end}}<dt>State</dt><dd>{{label .Runner.phase}}</dd>{{if .Runner.location}}<dt>Location</dt><dd>{{.Runner.location}}</dd>{{end}}<dt>Pool</dt><dd><a href="/pools/{{.Runner.pool}}">{{.Runner.pool}}</a></dd><dt>Assigned job</dt><dd>{{if .Runner.job_id}}<a href="/jobs/{{.Runner.job_id}}">{{.Runner.job_id}}</a>{{else}}None observed{{end}}</dd></dl>
 {{if and (eq .Role "operator") (not (stale .Runner.observed_at))}}<a class="button secondary" data-fresh-action href="/operate?kind=drain_runner&amp;target={{.Runner.id}}&amp;generation={{.Runner.generation}}">Preview drain</a>{{end}}
 <p><a href="/audit">Audit history</a></p></section>
 {{else if .Connect}}
@@ -193,6 +204,9 @@
 <div><small>Oldest wait</small><strong>{{if .Summary.oldest_waiting}}{{if eq .Summary.oldest_waiting.wait_seconds nil}}Unknown{{else}}{{.Summary.oldest_waiting.wait_seconds}}s{{end}}{{else}}—{{end}}</strong></div>
 </section>
 <p><a href="/pools">Pools</a> · <a href="/runners">Runners</a> · <a href="/audit">Audit history</a>{{if and (eq .Role "operator") (not (stale .Summary.observed_at))}} · <a data-fresh-action href="/operate?kind=scale_pool&amp;target={{.Summary.pool.id}}">Preview temporary scale</a>{{end}}</p>
+{{if and .Summary.pool.locations (gt (len .Summary.pool.locations) 1)}}
+<section class="card"><h2>Locations</h2><ul class="locations">{{range .Summary.pool.locations}}<li><strong>{{.location}}</strong> · {{.worker_count}} / {{.limit}} workers{{if .pending}} · {{.pending}} pending{{end}}<small>{{if .available}}Available{{else}}⚠ {{.reason}}{{end}}</small></li>{{end}}</ul></section>
+{{end}}
 {{if .Summary.oldest_waiting}}
 <section class="card"><h2>Needs attention</h2>
 {{range .Summary.attention}}<p>{{.message}} <a href="/jobs/{{.job.id}}">View job →</a></p>{{end}}

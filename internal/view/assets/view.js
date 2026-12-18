@@ -15,7 +15,7 @@ if (refresh) {
       const page = new DOMParser().parseFromString(await response.text(), "text/html");
       const observations = page.querySelector("#observations, #overview");
       if (!observations) throw Error("Job evidence unavailable");
-      for (const selector of ["#observations", ".status", "#overview", "#explanation", "#sizing"]) {
+      for (const selector of ["#observations", ".status", "#overview", "#explanation", "#sizing", "#placement"]) {
         const current = document.querySelector(selector);
         const next = page.querySelector(selector);
         if (current && next && !current.contains(document.activeElement)) {

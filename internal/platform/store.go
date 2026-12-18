@@ -11,6 +11,7 @@ import (
 
 	"cloud.google.com/go/datastore"
 	"github.com/q32llc/spotci/internal/contract"
+	"github.com/q32llc/spotci/internal/placement"
 	"github.com/q32llc/spotci/internal/sizing"
 )
 
@@ -18,29 +19,31 @@ var ErrNotFound = errors.New("job not found")
 var errBusy = errors.New("pool operation in progress")
 
 type worker struct {
-	InstanceID         string
-	Name               string
-	Generation         int64
-	RunnerName         string
-	RunnerID           int64
-	Candidate          int64
-	Assigned           int64
-	Phase              string
-	DrainOperation     string
-	AbsentAt           time.Time
-	AbsentWhileRunning bool
-	Seen               time.Time
-	Events             []contract.Event
-	Size               string
-	PoolName           string
-	RequestedAt        time.Time
-	CompletedSeen      time.Time
-	RetiredAt          time.Time
-	Metrics            *contract.WorkerMetrics
-	ExitSeen           bool
-	WarmReservation    string
-	WarmWorkloadKey    string
-	WarmExpiresAt      time.Time
+	InstanceID          string
+	Name                string
+	Generation          int64
+	RunnerName          string
+	RunnerID            int64
+	Candidate           int64
+	Assigned            int64
+	Phase               string
+	DrainOperation      string
+	AbsentAt            time.Time
+	AbsentWhileRunning  bool
+	Seen                time.Time
+	Events              []contract.Event
+	Size                string
+	PoolName            string
+	Location            string
+	PlacementGeneration uint64
+	RequestedAt         time.Time
+	CompletedSeen       time.Time
+	RetiredAt           time.Time
+	Metrics             *contract.WorkerMetrics
+	ExitSeen            bool
+	WarmReservation     string
+	WarmWorkloadKey     string
+	WarmExpiresAt       time.Time
 }
 
 type poolPolicy struct {
@@ -64,21 +67,24 @@ type recoveryCandidate struct {
 }
 
 type state struct {
-	Active            map[int64]bool
-	Workers           map[string]*worker
-	Requests          map[int64]time.Time
-	RequestSizes      map[int64]string
-	WarmBudget        sizing.Budget
-	WarmPending       map[string]warmAllocation
-	Policy            poolPolicy
-	PendingOperations map[string]bool
-	Recoveries        map[int64]recoveryCandidate
-	ObservedAt        time.Time
-	Worker            *worker
-	Candidate         int64
-	RequestedAt       time.Time
-	Lease             string
-	LeaseUntil        time.Time
+	Active                  map[int64]bool
+	Workers                 map[string]*worker
+	Requests                map[int64]time.Time
+	RequestSizes            map[int64]string
+	RequestPools            map[int64]string
+	RegionHealth            map[string]placement.PoolHealth
+	NextPlacementGeneration uint64
+	WarmBudget              sizing.Budget
+	WarmPending             map[string]warmAllocation
+	Policy                  poolPolicy
+	PendingOperations       map[string]bool
+	Recoveries              map[int64]recoveryCandidate
+	ObservedAt              time.Time
+	Worker                  *worker
+	Candidate               int64
+	RequestedAt             time.Time
+	Lease                   string
+	LeaseUntil              time.Time
 }
 
 type jobs interface {
@@ -351,6 +357,12 @@ func withLease(ctx context.Context, store Store, owner string, now time.Time, fn
 
 // Convert C1/C2 singleton state in place without losing an active worker.
 func (st *state) normalize() {
+	if st.RequestPools == nil {
+		st.RequestPools = map[int64]string{}
+	}
+	if st.RegionHealth == nil {
+		st.RegionHealth = map[string]placement.PoolHealth{}
+	}
 	if st.Workers == nil {
 		st.Workers = map[string]*worker{}
 	}

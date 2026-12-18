@@ -14,6 +14,7 @@ import (
 const warmCandidateKind = "SpotCIWarmWorkload"
 
 type warmAllocation struct {
+	PoolName    string
 	Reservation sizing.Reservation
 	Remaining   int
 }
@@ -104,8 +105,11 @@ func queuedInState(st *state, j jobs) ([]contract.Job, error) {
 	return out, nil
 }
 
-func (s *Server) matchWarmJob(j jobs, jobsList []contract.Job, workloadKey, size string, now time.Time) (contract.Job, bool, error) {
+func (s *Server) matchWarmJob(j jobs, jobsList []contract.Job, workloadKey, size, location string, now time.Time) (contract.Job, bool, error) {
 	for _, job := range jobsList {
+		if !acceptsLocation(job, location) {
+			continue
+		}
 		workload, err := workloadFor(job)
 		if err != nil {
 			continue
@@ -136,12 +140,18 @@ func (s *Server) promoteWarmWorker(st *state, j jobs, w *worker, now time.Time) 
 	if err != nil {
 		return false, err
 	}
-	job, ok, err := s.matchWarmJob(j, queued, w.WarmWorkloadKey, w.Size, now)
+	job, ok, err := s.matchWarmJob(j, queued, w.WarmWorkloadKey, w.Size, s.regionForPool(w.PoolName), now)
 	if err != nil || !ok {
 		return false, err
 	}
 	w.Candidate = job.ID
 	w.Phase = "boot"
+	if s.cfg.regionalEnabled() {
+		st.NextPlacementGeneration++
+		detail := placementDetail(&job, now)
+		detail.RequestedLocation, detail.Pool, detail.Rule, detail.Reason, detail.Generation = s.regionForPool(w.PoolName), w.PoolName, "prewarm_promoted", "Promoted warm capacity in the permitted region", st.NextPlacementGeneration
+		w.PlacementGeneration = detail.Generation
+	}
 	job.Events = addEvent(job.Events, "capacity_requested", now, "controller", "Reserved warm worker shape "+w.Size)
 	return true, j.Put(job)
 }
@@ -224,13 +234,17 @@ func (s *Server) prepareWarmCapacity(st *state, j jobs, now time.Time) (bool, er
 	sort.Strings(ids)
 	for _, id := range ids {
 		warm := st.WarmPending[id]
+		if health, ok := st.RegionHealth[s.warmGroup(warm)]; ok && !health.Available {
+			delete(st.WarmPending, id)
+			continue
+		}
 		if !st.Policy.Paused && !now.After(warm.Reservation.ExpiresAt.Add(2*time.Minute)) {
 			for warm.Remaining > 0 {
 				queued, err := queuedInState(st, j)
 				if err != nil {
 					return false, err
 				}
-				job, ok, err := s.matchWarmJob(j, queued, warm.Reservation.WorkloadKey, warm.Reservation.Size, now)
+				job, ok, err := s.matchWarmJob(j, queued, warm.Reservation.WorkloadKey, warm.Reservation.Size, s.regionForPool(s.warmGroup(warm)), now)
 				if err != nil {
 					return false, err
 				}
@@ -239,6 +253,13 @@ func (s *Server) prepareWarmCapacity(st *state, j jobs, now time.Time) (bool, er
 				}
 				st.Requests[job.ID] = warm.Reservation.StartsAt
 				st.RequestSizes[job.ID] = warm.Reservation.Size
+				if s.cfg.regionalEnabled() {
+					group := s.warmGroup(warm)
+					st.RequestPools[job.ID] = group
+					st.NextPlacementGeneration++
+					detail := placementDetail(&job, now)
+					detail.RequestedLocation, detail.Pool, detail.Rule, detail.Reason, detail.Generation = s.regionForPool(group), group, "prewarm_promoted", "Promoted pending warm capacity in the permitted region", st.NextPlacementGeneration
+				}
 				warm.Remaining--
 				job.Events = addEvent(job.Events, "capacity_requested", now, "controller", "Promoted pending warm capacity")
 				if err := j.Put(job); err != nil {
@@ -290,6 +311,33 @@ func (s *Server) allocateWarm(st *state, j jobs, keys []string, now time.Time) e
 			continue
 		}
 		occupied := len(st.Workers) + len(st.Requests) + pendingWarmCount(st)
+		warmPolicy := p
+		if s.cfg.regionalEnabled() {
+			if len(state.AllowedLocations) > 0 && (len(state.AllowedLocations) != 1 || state.AllowedLocations[0] != s.cfg.Region) {
+				continue
+			}
+			primaryOccupied := 0
+			for _, w := range st.Workers {
+				if s.regionForPool(w.PoolName) == s.cfg.Region {
+					primaryOccupied++
+				}
+			}
+			for id := range st.Requests {
+				if s.regionForPool(s.requestGroup(st, id)) == s.cfg.Region {
+					primaryOccupied++
+				}
+			}
+			for _, w := range st.WarmPending {
+				if s.regionForPool(s.warmGroup(w)) == s.cfg.Region {
+					primaryOccupied += w.Remaining
+				}
+			}
+			limit := s.cfg.placementConfig().LocationLimits[s.cfg.Region]
+			warmPolicy.MaxConcurrency = min(p.MaxConcurrency, occupied+max(0, limit-primaryOccupied))
+			if warmPolicy.MaxConcurrency <= occupied {
+				continue
+			}
+		}
 		if occupied >= p.MaxConcurrency {
 			return nil
 		}
@@ -301,7 +349,7 @@ func (s *Server) allocateWarm(st *state, j jobs, keys []string, now time.Time) e
 		}
 		budget := st.WarmBudget
 		budget.Reservations = append([]sizing.Reservation{}, budget.Reservations...)
-		choice, err := sizing.PlanPrewarm(p, state.Policy, state.Bursts, &budget, sizing.Demand{Occupied: occupied, MatchingIdle: matchingIdle}, now)
+		choice, err := sizing.PlanPrewarm(warmPolicy, state.Policy, state.Bursts, &budget, sizing.Demand{Occupied: occupied, MatchingIdle: matchingIdle}, now)
 		if err != nil {
 			return err
 		}
@@ -309,6 +357,10 @@ func (s *Server) allocateWarm(st *state, j jobs, keys []string, now time.Time) e
 			continue
 		}
 		reservation := *choice.Reservation
+		group := s.cfg.SizePools[reservation.Size]
+		if health, ok := st.RegionHealth[group]; ok && !health.Available {
+			continue
+		}
 		shape, _, ok := s.cfg.shape(reservation.Size)
 		if !ok || shape.HourlyMicros <= 0 {
 			continue
@@ -329,7 +381,7 @@ func (s *Server) allocateWarm(st *state, j jobs, keys []string, now time.Time) e
 			}
 		}
 		st.WarmBudget = budget
-		st.WarmPending[reservation.ID] = warmAllocation{Reservation: reservation, Remaining: reservation.Count}
+		st.WarmPending[reservation.ID] = warmAllocation{Reservation: reservation, Remaining: reservation.Count, PoolName: group}
 	}
 	return nil
 }
@@ -337,6 +389,23 @@ func (v poolView) warmForSize(size string, now time.Time) string {
 	var ids []string
 	for id, w := range v.WarmPending {
 		if w.Remaining > 0 && w.Reservation.Size == size && now.Before(w.Reservation.ExpiresAt) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	if len(ids) > 0 {
+		return ids[0]
+	}
+	return ""
+}
+
+func (s *Server) warmForPool(v poolView, size, pool string, now time.Time) string {
+	if !s.cfg.regionalEnabled() {
+		return v.warmForSize(size, now)
+	}
+	var ids []string
+	for id, w := range v.WarmPending {
+		if w.Remaining > 0 && w.Reservation.Size == size && s.warmGroup(w) == pool && now.Before(w.Reservation.ExpiresAt) {
 			ids = append(ids, id)
 		}
 	}

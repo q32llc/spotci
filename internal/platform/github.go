@@ -107,6 +107,9 @@ func (a *GitHubApp) runners() string {
 	return "https://api.github.com/orgs/" + url.PathEscape(a.cfg.Org) + "/actions/runners"
 }
 func (a *GitHubApp) Register(ctx context.Context, name string) (Registration, error) {
+	return a.RegisterInLocation(ctx, name, "")
+}
+func (a *GitHubApp) RegisterInLocation(ctx context.Context, name, location string) (Registration, error) {
 	token, err := a.access(ctx)
 	if err != nil {
 		return Registration{}, err
@@ -118,7 +121,17 @@ func (a *GitHubApp) Register(ctx context.Context, name string) (Registration, er
 		} `json:"runner"`
 		JIT string `json:"encoded_jit_config"`
 	}
-	err = request(ctx, a.http, http.MethodPost, a.runners()+"/generate-jitconfig", token, map[string]any{"name": name, "runner_group_id": a.cfg.RunnerGroupID, "labels": []string{"self-hosted", "Linux", "X64", "spotci"}, "work_folder": "_work"}, &out)
+	labels := []string{"self-hosted", "Linux", "X64", "spotci"}
+	if location != "" {
+		labels = append(labels, regionLabelPrefix+location)
+		if location == a.cfg.Region {
+			labels = append(labels, regionLabelPrefix+"primary")
+		}
+		if location == a.cfg.SecondaryRegion {
+			labels = append(labels, regionLabelPrefix+"secondary")
+		}
+	}
+	err = request(ctx, a.http, http.MethodPost, a.runners()+"/generate-jitconfig", token, map[string]any{"name": name, "runner_group_id": a.cfg.RunnerGroupID, "labels": labels, "work_folder": "_work"}, &out)
 	if err != nil {
 		return Registration{}, err
 	}

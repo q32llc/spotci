@@ -29,3 +29,7 @@ demo-recovery:
 .PHONY: demo-sizing
 demo-sizing:
 	./scripts/demo-sizing.sh
+
+.PHONY: demo-regions
+demo-regions:
+	./scripts/demo-regions.sh

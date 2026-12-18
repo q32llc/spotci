@@ -9,12 +9,15 @@ import (
 	"time"
 
 	"github.com/q32llc/spotci/internal/contract"
+	"github.com/q32llc/spotci/internal/placement"
 )
 
 type poolView struct {
 	Workers            map[string]*worker
 	Requests           map[int64]time.Time
 	RequestSizes       map[int64]string
+	RequestPools       map[int64]string
+	RegionHealth       map[string]placement.PoolHealth
 	WarmPending        map[string]warmAllocation
 	WarmReservedMicros int64
 	Policy             poolPolicy
@@ -26,7 +29,7 @@ type poolView struct {
 
 func viewState(st state) poolView {
 	st.normalize()
-	return poolView{Workers: st.Workers, Requests: st.Requests, RequestSizes: st.RequestSizes, WarmPending: st.WarmPending, WarmReservedMicros: st.WarmBudget.ReservedMicros, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
+	return poolView{Workers: st.Workers, Requests: st.Requests, RequestSizes: st.RequestSizes, RequestPools: st.RequestPools, RegionHealth: st.RegionHealth, WarmPending: st.WarmPending, WarmReservedMicros: st.WarmBudget.ReservedMicros, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
 }
 func (s *Server) snapshot(ctx context.Context) (poolView, error) {
 	v, err := s.store.ReadPool(ctx)
@@ -220,7 +223,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 	if s.cfg.sizingEnabled() {
 		return s.reconcileSizedCapacity(ctx, v, ob, now)
 	}
-	queued := v.pendingJobs()
+	queued := v.pendingJobsForLocation(s.cfg.Region)
 	// Running/registered workers already occupy slots. Keep assigned workers
 	// even when a temporary cap expires or a pool is paused.
 	live := 0
@@ -293,7 +296,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 			current.Active = append(current.Active, job)
 		}
 		sort.Slice(current.Active, func(i, j int) bool { return current.Active[i].ID < current.Active[j].ID })
-		ids := current.pendingJobs()
+		ids := current.pendingJobsForLocation(s.cfg.Region)
 		actualDesired = min(desired, st.Policy.limit(now, s.hardLimit()), live+len(ids))
 		if actualDesired <= ob.Target {
 			return errNoDemand
@@ -317,6 +320,13 @@ func (s *Server) reconcile(ctx context.Context) error {
 			job, err := j.Get(id)
 			if err != nil {
 				return err
+			}
+			_, allowed, err := s.queuePlacement(st, &job, s.cfg.DefaultSize, nil, now)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				continue
 			}
 			st.Requests[id] = now
 			job.Events = addEvent(job.Events, "capacity_requested", now, "controller", "Requested a worker")
@@ -399,6 +409,7 @@ func (s *Server) finishWorker(ctx context.Context, wr *worker, now time.Time, de
 		delete(st.Workers, w.InstanceID)
 		delete(st.Requests, w.Candidate)
 		delete(st.RequestSizes, w.Candidate)
+		delete(st.RequestPools, w.Candidate)
 		return nil
 	})
 }
@@ -458,7 +469,7 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		}
 		wr = v.Workers[e.InstanceID]
 	}
-	var actualShape, actualPool string
+	var actualShape, actualPool, actualLocation string
 	if e.Kind == "boot" || e.Kind == "claim" {
 		ob, err := s.provider.Observe(ctx)
 		if err != nil {
@@ -472,8 +483,11 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 			out.Action = "retire"
 			return out, nil
 		}
-		actualShape, actualPool = m.MachineType, m.PoolName
-		if s.cfg.sizingEnabled() && (actualShape == "" || s.cfg.SizePools[actualShape] != actualPool || wr != nil && wr.Size != "" && wr.Size != actualShape) {
+		actualShape, actualPool, actualLocation = m.MachineType, m.PoolName, m.Location
+		if actualLocation == "" {
+			actualLocation = s.regionForPool(actualPool)
+		}
+		if s.cfg.sizingEnabled() && (actualShape == "" || !s.validShapePool(actualShape, actualPool) || wr != nil && wr.Size != "" && (wr.Size != actualShape || (wr.PoolName != "" && wr.PoolName != actualPool) || (wr.Location != "" && wr.Location != actualLocation))) {
 			out.Action = "retire"
 			return out, nil
 		}
@@ -487,12 +501,12 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 			}
 			return out, nil
 		}
-		candidate := v.queued()
+		candidate := v.queuedForLocation(s.cfg.Region)
 		warmID := ""
 		if s.cfg.sizingEnabled() {
-			candidate = v.candidateForSize(actualShape)
+			candidate = s.candidateForPool(v, actualShape, actualPool)
 			if candidate == 0 {
-				warmID = v.warmForSize(actualShape, now)
+				warmID = s.warmForPool(v, actualShape, actualPool, now)
 			}
 		}
 		if candidate == 0 && warmID == "" || v.Policy.Paused || len(v.Workers) >= v.Policy.limit(now, s.hardLimit()) {
@@ -508,7 +522,7 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 				if !ok || warm.Remaining < 1 || !now.Before(warm.Reservation.ExpiresAt) || !s.prewarmEnabled() {
 					return errNoDemand
 				}
-				w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Phase: "warm", Seen: now, Size: actualShape, PoolName: actualPool, RequestedAt: warm.Reservation.StartsAt, WarmReservation: warmID, WarmWorkloadKey: warm.Reservation.WorkloadKey, WarmExpiresAt: warm.Reservation.ExpiresAt}
+				w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Phase: "warm", Seen: now, Size: actualShape, PoolName: actualPool, Location: actualLocation, RequestedAt: warm.Reservation.StartsAt, WarmReservation: warmID, WarmWorkloadKey: warm.Reservation.WorkloadKey, WarmExpiresAt: warm.Reservation.ExpiresAt}
 				st.Workers[e.InstanceID] = w
 				warm.Remaining--
 				if warm.Remaining == 0 {
@@ -522,14 +536,21 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 			if err != nil {
 				return err
 			}
-			if job.Status != "queued" || job.CancelRequested {
+			if job.Status != "queued" || job.CancelRequested || !acceptsLocation(job, actualLocation) {
 				return errNoDemand
 			}
-			w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Candidate: candidate, Phase: "boot", Seen: now, Size: actualShape, PoolName: actualPool, RequestedAt: st.Requests[candidate]}
+			w := &worker{InstanceID: e.InstanceID, Name: e.InstanceName, Generation: e.Generation, Candidate: candidate, Phase: "boot", Seen: now, Size: actualShape, PoolName: actualPool, Location: actualLocation, RequestedAt: st.Requests[candidate]}
+			if job.Placement != nil {
+				w.PlacementGeneration = job.Placement.Generation
+			}
 			st.Workers[e.InstanceID] = w
 			delete(st.Requests, candidate)
 			delete(st.RequestSizes, candidate)
-			return recordWorkerEvent(w, j, "booting", now, "worker", "VM supervisor started")
+			delete(st.RequestPools, candidate)
+			if err := s.recordRegionRecovery(st, j, w, now); err != nil {
+				return err
+			}
+			return recordWorkerEvent(w, j, "booting", now, "worker", "VM supervisor started in "+actualLocation)
 		})
 		if errors.Is(err, errNoDemand) {
 			out.Action = "retire"
@@ -550,15 +571,39 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		name := fmt.Sprintf("spotci-%s-%d", e.InstanceID, e.Generation)
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
 			w := st.Workers[e.InstanceID]
+			job, err := j.Get(w.Candidate)
+			if err != nil {
+				return err
+			}
+			if !acceptsLocation(job, actualLocation) {
+				return errNoDemand
+			}
 			w.RunnerName = name
 			w.Phase = "claiming"
 			w.Seen = now
 			return recordWorkerEvent(w, j, "registration_requested", now, "controller", "Requested JIT registration")
 		})
+		if errors.Is(err, errNoDemand) {
+			out.Action = "retire"
+			return out, s.markRetire(ctx, wr, now)
+		}
 		if err != nil {
 			return out, err
 		}
-		registration, err := s.github.Register(ctx, name)
+		var registration Registration
+		if regional, ok := s.github.(interface {
+			RegisterInLocation(context.Context, string, string) (Registration, error)
+		}); ok {
+			location := wr.Location
+			if location == "" {
+				location = s.cfg.Region
+			}
+			registration, err = regional.RegisterInLocation(ctx, name, location)
+		} else if s.cfg.regionalEnabled() {
+			err = errors.New("regional runner registration unavailable")
+		} else {
+			registration, err = s.github.Register(ctx, name)
+		}
 		if err != nil {
 			slog.Warn("JIT registration failed", "error", err)
 			out.Action = "retire"

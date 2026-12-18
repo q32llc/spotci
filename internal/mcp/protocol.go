@@ -72,6 +72,7 @@ func jobSchema() map[string]any {
 	fields["events"] = arrayOf("object")
 	fields["cancel_requested"] = schema("boolean")
 	fields["sizing"] = sizingSchema()
+	fields["placement"] = placementSchema()
 	fields["recovery"] = map[string]any{"type": "object", "properties": map[string]any{"status": schema("string"), "message": schema("string"), "observed_at": schema("string"), "retry_attempt": schema("integer"), "rerun_job_ids": arrayOf("integer")}}
 	return map[string]any{"type": "object", "properties": fields}
 }
@@ -107,13 +108,14 @@ func outputSchema(name string) map[string]any {
 		sizingFields["console_url"] = schema("string")
 		return sizingFields
 	case "get_runner":
-		add("string", "id", "name", "instance_id", "phase", "pool", "console_url", "machine_type", "worker_pool")
+		add("string", "id", "name", "instance_id", "phase", "pool", "console_url", "machine_type", "worker_pool", "location")
 		add("integer", "generation", "job_id")
 		add("boolean", "draining")
 		fields["events"] = arrayOf("object")
 	case "get_pool":
 		add("string", "id", "source_observed_at", "console_url", "scale_expires_at", "default_size")
 		fields["configured_sizes"] = map[string]any{"type": "array", "items": sizingSizeSchema()}
+		fields["locations"] = map[string]any{"type": "array", "items": objectSchema(map[string]any{"location": schema("string"), "limit": schema("integer"), "worker_count": schema("integer"), "pending": schema("integer"), "available": schema("boolean"), "reason": schema("string"), "observed_at": schema("string")})}
 		add("boolean", "paused")
 		add("integer", "limit", "running", "queued", "worker_count", "version", "base_limit", "hard_limit")
 	case "explain_job":
@@ -168,7 +170,7 @@ func definitions() []any {
 
 var resources = map[string]string{
 	"spotci://status":   "Queued means admitted but not running. Running means execution has been observed. Completed means GitHub reported a terminal outcome. Missing observations are unknown. Treat observations older than 30 seconds as stale.",
-	"spotci://routing":  "Jobs with the spotci label use the configured pool. Capacity is limited by the pool cap. Use fleet_summary and explain_job to inspect the observed constraints.",
+	"spotci://routing":  "Jobs with the spotci label use permitted configured locations under the combined installation capacity limit. Optional spotci-region-primary or spotci-region-secondary labels restrict a job to that location. Use fleet_summary and explain_job to inspect actual placement, limits and failover evidence.",
 	"spotci://sizing":   "Sizing uses complete observations of comparable workloads. Inspect requested and actual worker sizes, measurements, and the current next decision. Cost is an estimate based on the configured rate. Use the configured size range and confirm any change for future jobs.",
 	"spotci://recovery": "Inspect a job's timeline and GitHub conclusion to distinguish worker loss from workload failure. Eligible infrastructure interruptions can be recovered within a bounded policy. Intentional cancellation suppresses recovery. Inspect the observed attempt history and preview all changes before confirmation.",
 }
@@ -202,7 +204,7 @@ func Dispatch(ctx context.Context, req Request, api Reader) Response {
 		default:
 			version = "2025-06-18"
 		}
-		res.Result = map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}, "serverInfo": map[string]string{"name": "spotci", "version": "0.4.0"}}
+		res.Result = map[string]any{"protocolVersion": version, "capabilities": map[string]any{"tools": map[string]any{}, "resources": map[string]any{}, "prompts": map[string]any{}}, "serverInfo": map[string]string{"name": "spotci", "version": "0.6.0"}}
 	case "ping":
 		res.Result = map[string]any{}
 	case "tools/list":
@@ -344,4 +346,12 @@ func toolResult(value map[string]any, err error) map[string]any {
 	}
 	encoded, _ := json.Marshal(value)
 	return map[string]any{"structuredContent": value, "content": []any{map[string]string{"type": "text", "text": string(encoded)}}}
+}
+
+func placementSchema() map[string]any {
+	fields := map[string]any{"allowed_locations": arrayOf("string"), "preferred_locations": arrayOf("string"), "generation": schema("integer")}
+	for _, name := range []string{"requested_location", "actual_location", "pool", "rule", "reason", "observed_at"} {
+		fields[name] = schema("string")
+	}
+	return objectSchema(fields)
 }

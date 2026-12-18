@@ -68,3 +68,13 @@ spotci operations preview auto_size JOB_ID --profile dev
 ```
 
 Review the returned decision and affected scope before confirming the selected intent. Existing running jobs continue using their current workers. Future allocations follow the confirmed workload policy.
+
+## Inspect regional placement
+
+Installations can optionally enable a second location. An unchanged workflow can use either permitted location when preferred capacity is occupied or unavailable. To keep a job in a selected logical location, use its additional runner label:
+
+```yaml
+runs-on: [self-hosted, spotci, spotci-region-primary]
+```
+
+Use `spotci-region-secondary` to restrict a job to the configured second location. A restricted job remains queued when that location has no permitted capacity. Check the console's regional placement evidence, `spotci jobs explain JOB_ID`, or MCP `explain_job` and `get_pool`.

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -28,6 +29,9 @@ type Config struct {
 	DefaultSize                                                                                                                                  string
 	SizePools                                                                                                                                    map[string]string
 	SizeRates                                                                                                                                    map[string]int64
+	SecondaryRegion                                                                                                                              string
+	SecondarySizePools                                                                                                                           map[string]string
+	PrimaryRegionLimit, SecondaryRegionLimit                                                                                                     int
 	PrewarmBudgetMicros                                                                                                                          int64
 	PrewarmMinutes                                                                                                                               int
 	InstallationID, RunnerGroupID                                                                                                                int64
@@ -71,6 +75,27 @@ func ConfigFromEnv() (Config, error) {
 			return c, errors.New("invalid SPOTCI_PREWARM_MINUTES")
 		}
 		c.PrewarmMinutes = n
+	}
+	c.SecondaryRegion = strings.TrimSpace(os.Getenv("SPOTCI_SECONDARY_REGION"))
+	if raw := os.Getenv("SPOTCI_SECONDARY_SIZE_POOLS"); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &c.SecondarySizePools); err != nil {
+			return c, errors.New("invalid SPOTCI_SECONDARY_SIZE_POOLS JSON mapping")
+		}
+	}
+	for _, setting := range []struct {
+		key   string
+		value *int
+	}{{"SPOTCI_PRIMARY_REGION_LIMIT", &c.PrimaryRegionLimit}, {"SPOTCI_SECONDARY_REGION_LIMIT", &c.SecondaryRegionLimit}} {
+		if raw := os.Getenv(setting.key); raw != "" {
+			n, err := strconv.Atoi(raw)
+			if err != nil || n < 0 || n > c.MaxCapacity {
+				return c, fmt.Errorf("invalid %s", setting.key)
+			}
+			*setting.value = n
+		}
+	}
+	if err := validateRegionalConfig(c); err != nil {
+		return c, err
 	}
 	if err := validateSizingConfig(c); err != nil {
 		return c, err
@@ -135,7 +160,13 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, store: store, provider: cloud, dispatcher: cloud, verify: googleIdentity, now: time.Now}
-	if len(cfg.SizePools) > 0 {
+	if cfg.regionalEnabled() {
+		provider, err := NewRegionalGCP(cloud, cfg)
+		if err != nil {
+			return nil, err
+		}
+		s.provider = provider
+	} else if len(cfg.SizePools) > 0 {
 		provider, err := NewAdaptiveGCP(cloud, cfg.SizePools, cfg.DefaultSize, cfg.MaxCapacity)
 		if err != nil {
 			return nil, err
@@ -298,6 +329,9 @@ type githubJob struct {
 
 func (j githubJob) contract(installation int64, repository string) contract.Job {
 	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Ref: j.HeadBranch, Workflow: j.WorkflowName, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
+	if locations := requestedLocations(j.Labels); len(locations) > 0 {
+		job.Placement = &contract.JobPlacement{AllowedLocations: locations}
+	}
 	// Preserve GitHub's lifecycle timestamps across the webhook and API paths.
 	// A completed job can supply execution evidence even if its in-progress
 	// delivery was missed. A skipped or unassigned job does not establish a run.
@@ -461,6 +495,7 @@ func githubStageFacts(in contract.Job, at time.Time, source string) []contract.E
 }
 
 func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, source string) error {
+	s.cfg.normalizeJobLocations(&in)
 	facts := githubStageFacts(in, at, source)
 	return s.store.Update(ctx, func(st *state, j jobs) error {
 		in := in
@@ -499,6 +534,12 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			in.Events = old.Events
 			in.Recovery = old.Recovery
 			in.Sizing = old.Sizing
+			if old.Placement != nil {
+				if in.Placement != nil && len(in.Placement.AllowedLocations) > 0 {
+					old.Placement.AllowedLocations = in.Placement.AllowedLocations
+				}
+				in.Placement = old.Placement
+			}
 			if in.WorkflowID == 0 {
 				in.WorkflowID = old.WorkflowID
 			}
@@ -547,6 +588,7 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			}
 			if wr := matching; wr != nil {
 				if associateWorker(&in, wr) {
+					s.bindWorkerPlacement(&in, wr, at)
 					s.attachWorkerSizing(&in, wr, at)
 					if err := s.noteConcurrency(st, j, &in, at); err != nil {
 						return err
@@ -564,6 +606,7 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 					return err
 				}
 				if err == nil && associateWorker(&in, &wr) {
+					s.bindWorkerPlacement(&in, &wr, at)
 					if err := s.recordSizingObservation(j, &in, &wr, at); err != nil {
 						return err
 					}
@@ -589,6 +632,9 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 	})
 }
 func associateWorker(job *contract.Job, wr *worker) bool {
+	if wr.Location != "" && !acceptsLocation(*job, wr.Location) {
+		return false
+	}
 	if wr.Assigned != 0 && wr.Assigned != job.ID {
 		return false
 	}

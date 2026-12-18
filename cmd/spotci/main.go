@@ -282,6 +282,15 @@ func run(args []string, out io.Writer, in io.Reader) error {
 		fmt.Fprintf(out, " (%s)", value.Conclusion)
 	}
 	fmt.Fprintf(out, "\n%s\n", api.Link(id))
+	if placement := value.Placement; placement != nil {
+		fmt.Fprintf(out, "Location: %s (requested %s)\n", valueOrUnknown(placement.ActualLocation), valueOrUnknown(placement.RequestedLocation))
+		if placement.Rule != "" {
+			fmt.Fprintf(out, "Placement: %s — %s\n", placement.Rule, placement.Reason)
+		}
+		if len(placement.AllowedLocations) > 0 {
+			fmt.Fprintf(out, "Allowed locations: %s\n", strings.Join(placement.AllowedLocations, ", "))
+		}
+	}
 	if value.Outcome != "" {
 		fmt.Fprintf(out, "Outcome: %s\n", value.Outcome)
 	}

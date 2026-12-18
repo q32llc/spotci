@@ -26,7 +26,7 @@ func summarize(job contract.Job, pool string, now time.Time) contract.JobSummary
 	out := contract.JobSummary{
 		ID: job.ID, InstallationID: job.InstallationID, Repository: job.Repository, RunID: job.RunID,
 		Attempt: job.Attempt, SHA: job.SHA, Ref: job.Ref, Name: job.Name, Status: job.Status,
-		Conclusion: job.Conclusion, CancelRequested: job.CancelRequested, Outcome: jobOutcome(job), Recovery: job.Recovery, Sizing: job.Sizing, WorkflowID: job.WorkflowID, Workflow: job.Workflow, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
+		Conclusion: job.Conclusion, CancelRequested: job.CancelRequested, Outcome: jobOutcome(job), Recovery: job.Recovery, Sizing: job.Sizing, Placement: job.Placement, WorkflowID: job.WorkflowID, Workflow: job.Workflow, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
 		RunnerName: job.RunnerName, InstanceID: job.InstanceID, Generation: job.Generation,
 		Pool: pool, ObservedAt: job.ObservedAt, ConsoleURL: fmt.Sprintf("/jobs/%d", job.ID),
 	}
@@ -75,6 +75,7 @@ func (s *Server) describePool(v poolView, now time.Time) contract.Pool {
 		}
 	}
 	p.WorkerCount = len(v.Workers)
+	p.Locations = s.regionalWorkerSummaries(v, now)
 	return p
 }
 
@@ -91,7 +92,7 @@ func describeRunner(w *worker, pool string) contract.Runner {
 		job = w.Candidate
 	}
 	return contract.Runner{ID: runnerID(w), Name: w.RunnerName, InstanceID: w.InstanceID, Generation: w.Generation,
-		Phase: w.Phase, MachineType: w.Size, WorkerPool: w.PoolName, Draining: w.DrainOperation != "", JobID: job, ObservedAt: w.Seen, Pool: pool, Events: append([]contract.Event{}, w.Events...),
+		Phase: w.Phase, MachineType: w.Size, Location: w.Location, WorkerPool: w.PoolName, Draining: w.DrainOperation != "", JobID: job, ObservedAt: w.Seen, Pool: pool, Events: append([]contract.Event{}, w.Events...),
 		ConsoleURL: "/runners/" + url.PathEscape(runnerID(w)),
 	}
 }
@@ -141,6 +142,26 @@ func (s *Server) explain(job contract.Job, v poolView, now time.Time) contract.E
 		out.Message = "The pool is paused. New capacity will not start."
 		out.NextStep = "Resume the pool to admit waiting work."
 		return out
+	}
+	if job.Placement != nil && !s.cfg.regionalEnabled() && !acceptsLocation(job, s.cfg.Region) {
+		out.Reason = "allowed_locations_unavailable"
+		out.Message = "Requested location is not configured for this installation."
+		out.NextStep = "Wait for capacity in the permitted location."
+		return out
+	}
+	if job.Placement != nil {
+		switch job.Placement.Rule {
+		case "allowed_locations_unavailable":
+			out.Reason = job.Placement.Rule
+			out.Message = job.Placement.Reason
+			out.NextStep = "Wait for capacity in the permitted location."
+			return out
+		case "regional_failover":
+			out.Reason = job.Placement.Rule
+			out.Message = "Selected " + job.Placement.RequestedLocation + ": " + job.Placement.Reason
+			out.NextStep = "Follow worker provisioning in the permitted alternate region."
+			return out
+		}
 	}
 	var workers []*worker
 	for _, w := range v.Workers {

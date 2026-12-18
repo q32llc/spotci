@@ -1,0 +1,45 @@
+name: SpotCI regional placement demo
+run-name: regions-${{ inputs.correlation }}
+on:
+  workflow_dispatch:
+    inputs:
+      correlation:
+        required: true
+        type: string
+      scenario:
+        required: true
+        type: choice
+        options: [hold, unrestricted, restricted]
+      hold_seconds:
+        required: false
+        default: '420'
+        type: string
+permissions:
+  contents: read
+jobs:
+  hold:
+    if: inputs.scenario == 'hold'
+    name: regional-hold
+    runs-on: [self-hosted, spotci, spotci-region-primary]
+    timeout-minutes: 12
+    steps:
+      - name: Occupy primary capacity
+        env:
+          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+        run: |
+          [[ "$HOLD_SECONDS" =~ ^[0-9]+$ ]] && (( HOLD_SECONDS >= 60 && HOLD_SECONDS <= 600 ))
+          sleep "$HOLD_SECONDS"
+  unrestricted:
+    if: inputs.scenario == 'unrestricted'
+    name: regional-unrestricted
+    runs-on: [self-hosted, spotci]
+    timeout-minutes: 8
+    steps:
+      - run: sleep 10
+  restricted:
+    if: inputs.scenario == 'restricted'
+    name: regional-restricted
+    runs-on: [self-hosted, spotci, spotci-region-primary]
+    timeout-minutes: 8
+    steps:
+      - run: sleep 10

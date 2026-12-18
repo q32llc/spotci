@@ -68,20 +68,21 @@ func (s *Server) enrichWorkloadIdentities(ctx context.Context, v poolView) error
 
 func (s *Server) updateLegacyWorkerSizes(ctx context.Context, v poolView, ob Observation) error {
 	for _, w := range v.Workers {
-		if w.Size != "" {
+		if w.Size != "" && (!s.cfg.regionalEnabled() || w.Location != "") {
 			continue
 		}
 		m := member(ob, w.InstanceID, w.Name)
-		if m == nil || m.ID != w.InstanceID || m.MachineType == "" || s.cfg.SizePools[m.MachineType] != m.PoolName {
+		if m == nil || m.ID != w.InstanceID || m.MachineType == "" || !s.validShapePool(m.MachineType, m.PoolName) {
 			continue
 		}
 		if err := s.store.Update(ctx, func(st *state, j jobs) error {
 			current := st.Workers[w.InstanceID]
-			if current == nil || current.Size != "" {
+			if current == nil || (current.Size != "" && (!s.cfg.regionalEnabled() || current.Location != "")) {
 				return nil
 			}
 			current.Size = m.MachineType
 			current.PoolName = m.PoolName
+			current.Location = s.regionForPool(m.PoolName)
 			// A C3 worker has no trustworthy shape-specific reservation time.
 			// Preserve identity and expose measurements, but do not make a
 			// complete cost observation for this legacy allocation.
@@ -97,14 +98,15 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 	if !ok {
 		return errors.New("shape-specific capacity provider unavailable")
 	}
-	if ob.TargetBySize == nil {
+	targets := s.providerTargets(ob)
+	if targets == nil {
 		return errors.New("shape-specific target observation unavailable")
 	}
 	if err := s.updateLegacyWorkerSizes(ctx, v, ob); err != nil {
 		return err
 	}
 	for _, w := range v.Workers {
-		if w.Size == "" {
+		if w.Size == "" || (s.cfg.regionalEnabled() && w.Location == "") {
 			// Refresh after migrating a C3 worker; never change group capacity
 			// while the size of a live worker is ambiguous.
 			return nil
@@ -121,11 +123,24 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 	liveBySize := map[string]int{}
 	retiring := false
 	var requests map[int64]time.Time
-	var requestSizes map[int64]string
+	var requestGroups map[int64]string
+	physical := map[string]int{}
+	allPhysical := map[string]int{}
+	for _, m := range ob.Instances {
+		if m.MachineType == "" || !s.validShapePool(m.MachineType, m.PoolName) {
+			return errors.New("unrecognized observed worker group")
+		}
+		group := s.placementGroup(m.MachineType, m.PoolName)
+		allPhysical[group]++
+		if !s.cfg.regionalEnabled() || !m.CapacityExhausted || m.ID != "" {
+			physical[group]++
+		}
+	}
 	if err := s.store.Update(ctx, func(st *state, j jobs) error {
 		plan = map[string]int{}
 		liveBySize = map[string]int{}
 		var err error
+		s.refreshRegionalHealth(st, ob, now)
 		retiring, err = s.prepareWarmCapacity(st, j, now)
 		if err != nil {
 			return err
@@ -147,7 +162,7 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 			if _, _, ok := s.cfg.shape(w.Size); !ok {
 				return errors.New("worker has no configured machine shape")
 			}
-			liveBySize[w.Size]++
+			liveBySize[s.workerGroup(w)]++
 		}
 		slots := max(0, st.Policy.limit(now, s.hardLimit())-len(st.Workers)-pendingWarmCount(st))
 		if st.Policy.Paused {
@@ -157,6 +172,14 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 		// be provisioning and a later policy change applies to future reserves.
 		nextRequests := map[int64]time.Time{}
 		nextSizes := map[int64]string{}
+		nextPools := map[int64]string{}
+		occupied := map[string]int{}
+		for group, count := range liveBySize {
+			occupied[group] = count
+		}
+		for _, warm := range st.WarmPending {
+			occupied[s.warmGroup(warm)] += warm.Remaining
+		}
 		for _, id := range ids {
 			if len(nextRequests) >= slots {
 				break
@@ -172,8 +195,35 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 			if _, _, ok := s.cfg.shape(size); !ok {
 				continue
 			}
+			group := s.requestGroup(st, id)
+			job, err := j.Get(id)
+			if err != nil {
+				return err
+			}
+			location := s.cfg.Region
+			if s.cfg.regionalEnabled() {
+				location = s.regionForPool(group)
+			}
+			if !acceptsLocation(job, location) {
+				continue
+			}
+			if s.cfg.regionalEnabled() {
+				if health, ok := st.RegionHealth[group]; ok && !health.Available && targets[group] == 0 && allPhysical[group] == 0 {
+					job, err := j.Get(id)
+					if err != nil {
+						return err
+					}
+					job.Events = addEvent(job.Events, "capacity_exhausted", now, "provider", s.regionForPool(group)+": "+health.Reason)
+					if err := j.Put(job); err != nil {
+						return err
+					}
+					continue
+				}
+				nextPools[id] = group
+			}
 			nextRequests[id] = at
 			nextSizes[id] = size
+			occupied[group]++
 		}
 		for _, id := range ids {
 			if len(nextRequests) >= slots {
@@ -190,8 +240,22 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 			if err != nil {
 				return err
 			}
+			pool, ok, err := s.queuePlacement(st, &job, size, occupied, now)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				if err := j.Put(job); err != nil {
+					return err
+				}
+				continue
+			}
+			if s.cfg.regionalEnabled() {
+				nextPools[id] = pool
+			}
 			nextRequests[id] = now
 			nextSizes[id] = size
+			occupied[s.placementGroup(size, pool)]++
 			job.Events = addEvent(job.Events, "capacity_requested", now, "controller", "Requested worker shape "+size)
 			if err := j.Put(job); err != nil {
 				return err
@@ -199,21 +263,30 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 		}
 		st.Requests = nextRequests
 		st.RequestSizes = nextSizes
+		st.RequestPools = nextPools
 		if len(ids) == 0 {
 			if err := s.allocateWarm(st, j, keys, now); err != nil {
 				return err
 			}
 		}
 		requests = nextRequests
-		requestSizes = nextSizes
+		requestGroups = map[int64]string{}
+		for id, size := range nextSizes {
+			requestGroups[id] = s.placementGroup(size, nextPools[id])
+		}
 		for size, n := range liveBySize {
 			plan[size] = n
 		}
-		for _, size := range nextSizes {
-			plan[size]++
+		for _, group := range requestGroups {
+			if s.cfg.regionalEnabled() {
+				if health, ok := st.RegionHealth[group]; ok && !health.Available {
+					continue
+				}
+			}
+			plan[group]++
 		}
 		for _, warm := range st.WarmPending {
-			plan[warm.Reservation.Size] += warm.Remaining
+			plan[s.warmGroup(warm)] += warm.Remaining
 		}
 		return nil
 	}); err != nil {
@@ -222,25 +295,18 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 	if retiring {
 		return nil
 	}
-	physical := map[string]int{}
-	for _, m := range ob.Instances {
-		if m.MachineType == "" || s.cfg.SizePools[m.MachineType] != m.PoolName {
-			return errors.New("unrecognized observed worker group")
-		}
-		physical[m.MachineType]++
-	}
 	expired := map[string]bool{}
 	for id, at := range requests {
 		if now.Sub(at) > 8*time.Minute {
-			expired[requestSizes[id]] = true
+			expired[requestGroups[id]] = true
 		}
 	}
 	for _, m := range ob.Instances {
 		if memberWorker(v.Workers, m) != nil {
 			continue
 		}
-		size := m.MachineType
-		if (ob.TargetBySize[size] > plan[size] || expired[size]) && settled(m) {
+		size := s.placementGroup(m.MachineType, m.PoolName)
+		if (targets[size] > plan[size] || expired[size]) && settled(m) && (!s.cfg.regionalEnabled() || m.ID != "") {
 			if err := s.provider.Delete(ctx, m); err != nil {
 				return err
 			}
@@ -254,11 +320,11 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 	// empty group using ResizePlan, otherwise delete identified unclaimed VMs
 	// above and await the next confirmed provider observation.
 	reductions := map[string]int{}
-	for size, n := range ob.TargetBySize {
+	for size, n := range targets {
 		reductions[size] = n
 	}
 	hasReduction := false
-	for size, n := range ob.TargetBySize {
+	for size, n := range targets {
 		if n <= plan[size] && !expired[size] {
 			continue
 		}
@@ -286,7 +352,7 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 	}
 	different := false
 	for size, n := range plan {
-		if ob.TargetBySize[size] != n {
+		if targets[size] != n {
 			different = true
 			break
 		}
@@ -299,9 +365,10 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 func (s *Server) clearExpiredShapeRequests(ctx context.Context, size string, now time.Time) error {
 	return s.store.Update(ctx, func(st *state, _ jobs) error {
 		for id, at := range st.Requests {
-			if st.RequestSizes[id] == size && now.Sub(at) > 8*time.Minute {
+			if s.requestGroup(st, id) == size && now.Sub(at) > 8*time.Minute {
 				delete(st.Requests, id)
 				delete(st.RequestSizes, id)
+				delete(st.RequestPools, id)
 			}
 		}
 		return nil
