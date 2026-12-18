@@ -27,7 +27,7 @@ FOUNDATION_ONLY=1 python3 release.py install --bundle ./download \
 
 The command verifies the downloaded package before executing its installation scripts. If setup is interrupted, rerun with a new empty destination and the same project and region. Terraform resumes from the remote project state.
 
-Create a private organization-owned GitHub App with a `workflow_job` webhook, Actions read permission on the selected repository, and organization self-hosted runners write permission. Its webhook URL will be `https://spotci-webhook-PROJECT_NUMBER.REGION.run.app/webhooks/github`. Install the App on the selected private repository. Create a runner group restricted to that repository and disallow public repositories. Record the App ID, installation ID and group ID. The released `scripts/register-github-app.py` helper can create the App and upload its generated credentials to your project.
+Create a private organization-owned GitHub App with a `workflow_job` webhook, Actions write permission on the selected repository for recovery and cancellation, and organization self-hosted runners write permission. Its webhook URL will be `https://spotci-webhook-PROJECT_NUMBER.REGION.run.app/webhooks/github`. Install the App on the selected private repository. Create a runner group restricted to that repository and disallow public repositories. Record the App ID, installation ID and group ID. The released `scripts/register-github-app.py` helper can create the App and upload its generated credentials to your project.
 
 Store the App PEM and webhook secret directly in your project's Secret Manager:
 

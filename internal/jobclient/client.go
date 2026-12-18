@@ -2,6 +2,7 @@
 package jobclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -24,11 +25,18 @@ type Client struct {
 	http            *http.Client
 	controller      bool
 	expectedAccount string
+	actor, scope    string
 }
 
-type HTTPError struct{ Status int }
+type HTTPError struct {
+	Status  int
+	Message string
+}
 
 func (e *HTTPError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
 	switch e.Status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return "access denied; check Google identity and IAP programmatic access"
@@ -71,6 +79,13 @@ func NewController(base string, token TokenSource) (*Client, error) {
 
 func (c *Client) ExpectAccount(account string) { c.expectedAccount = account }
 
+// ForActor binds a verified gateway principal to an isolated controller client.
+func (c *Client) ForActor(actor, scope string) *Client {
+	copy := *c
+	copy.actor, copy.scope = actor, scope
+	return &copy
+}
+
 func (c *Client) Get(ctx context.Context, id int64) (contract.Job, error) {
 	var job contract.Job
 	if id <= 0 {
@@ -99,6 +114,23 @@ func (c *Client) Read(ctx context.Context, path string, query url.Values) (map[s
 }
 
 func (c *Client) read(ctx context.Context, path string, query url.Values, result any) error {
+	return c.request(ctx, http.MethodGet, path, query, nil, result)
+}
+
+func (c *Client) Write(ctx context.Context, path string, body any) (map[string]any, error) {
+	if path != contract.OperationPreviewPath && path != contract.OperationCommitPath {
+		return nil, errors.New("invalid operation write path")
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	err = c.request(ctx, http.MethodPost, path, nil, bytes.NewReader(raw), &result)
+	return result, err
+}
+
+func (c *Client) request(ctx context.Context, method, path string, query url.Values, body io.Reader, result any) error {
 	if !strings.HasPrefix(path, "/v1/") || strings.Contains(path, "..") || strings.ContainsAny(path, "?#") {
 		return errors.New("invalid operations path")
 	}
@@ -112,11 +144,14 @@ func (c *Client) read(ctx context.Context, path string, query url.Values, result
 	if token == "" {
 		return errors.New("Google identity token is empty")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	if c.expectedAccount != "" {
 		req.Header.Set("X-SpotCI-Expected-Account", c.expectedAccount)
@@ -124,14 +159,45 @@ func (c *Client) read(ctx context.Context, path string, query url.Values, result
 	// The controller needs the original signature if Cloud Run IAM strips it.
 	if c.controller {
 		req.Header.Set("X-SpotCI-Identity", token)
+		if c.actor != "" {
+			req.Header.Set(contract.ActorHeader, c.actor)
+			req.Header.Set(contract.ScopeHeader, c.scope)
+		}
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("job API unavailable: %w", err)
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return &HTTPError{Status: res.StatusCode}
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		apiErr := &HTTPError{Status: res.StatusCode}
+		if strings.HasPrefix(path, "/v1/operations") || strings.HasPrefix(path, contract.AuditPath) {
+			switch res.StatusCode {
+			case 400:
+				apiErr.Message = "Invalid operation parameters or confirmation."
+			case 401, 403:
+				apiErr.Message = "Operator permission and write scope required for changes."
+			case 404:
+				apiErr.Message = "Operation or target not found."
+			case 409:
+				apiErr.Message = "Target changed, intent expired, or retry key conflicts; review the operation and preview again if needed."
+			case 503:
+				apiErr.Message = "Operation unavailable; retry with the same idempotency key if confirming."
+			}
+
+			var failure struct {
+				Error   string `json:"error"`
+				Message string `json:"message"`
+			}
+			if json.NewDecoder(io.LimitReader(res.Body, 16<<10)).Decode(&failure) == nil {
+				if failure.Message != "" {
+					apiErr.Message = failure.Message
+				} else if failure.Error != "" {
+					apiErr.Message = failure.Error
+				}
+			}
+		}
+		return apiErr
 	}
 	decoder := json.NewDecoder(io.LimitReader(res.Body, 4<<20))
 	decoder.UseNumber()

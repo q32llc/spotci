@@ -157,11 +157,11 @@ func pause(ctx context.Context, duration time.Duration) bool {
 	}
 }
 
-func (s *supervisor) retire() {
+func (s *supervisor) retire(kind string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	for {
-		if _, err := s.event(ctx, "exit"); err == nil {
+		if _, err := s.event(ctx, kind); err == nil {
 			return
 		} else {
 			log.Printf("reporting worker exit: %v", err)
@@ -174,13 +174,19 @@ func (s *supervisor) retire() {
 
 func (s *supervisor) run(ctx context.Context) error {
 	if err := markClaim(s.journal); err != nil {
-		s.retire()
+		s.retire("exit")
 		if errors.Is(err, os.ErrExist) {
 			return errors.New("previous claim exists; retiring worker")
 		}
 		return fmt.Errorf("cannot persist claim intent: %w", err)
 	}
-	defer s.retire()
+	defer func() {
+		kind := "exit"
+		if ctx.Err() != nil {
+			kind = "interrupted"
+		}
+		s.retire(kind)
+	}()
 	for {
 		response, err := s.event(ctx, "boot")
 		if err == nil {

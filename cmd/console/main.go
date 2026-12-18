@@ -51,7 +51,30 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	srv := &http.Server{Addr: ":" + port, Handler: view.NewOperations(api.Get, api.Read, auth, os.Getenv("PROJECT_ID"), os.Getenv("CONSOLE_URL"), os.Getenv("MCP_URL")), ReadHeaderTimeout: 5 * time.Second}
+	operatorEmail := os.Getenv("SPOTCI_OPERATOR_EMAIL")
+	role := func(account string) string {
+		if operatorEmail != "" && strings.EqualFold(account, operatorEmail) {
+			return "operator"
+		}
+		return "viewer"
+	}
+	clientFor := func(account string) *jobclient.Client {
+		scope := "spotci.read"
+		if role(account) == "operator" {
+			scope += " spotci.write"
+		}
+		return api.ForActor(account, scope)
+	}
+	access := view.OperatorAccess{
+		Role: role,
+		Read: func(ctx context.Context, account, path string, q url.Values) (map[string]any, error) {
+			return clientFor(account).Read(ctx, path, q)
+		},
+		Write: func(ctx context.Context, account, path string, body any) (map[string]any, error) {
+			return clientFor(account).Write(ctx, path, body)
+		},
+	}
+	srv := &http.Server{Addr: ":" + port, Handler: view.NewOperatorOperations(api.Get, api.Read, auth, os.Getenv("PROJECT_ID"), os.Getenv("CONSOLE_URL"), os.Getenv("MCP_URL"), access), ReadHeaderTimeout: 5 * time.Second}
 	log.Printf("SpotCI console listening on port %s", port)
 	log.Fatal(srv.ListenAndServe())
 }

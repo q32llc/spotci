@@ -1,18 +1,59 @@
 {
   "name": "spotci",
-  "version": "0.2.0",
-  "description": "Read-only CI queue and worker diagnosis",
-  "transports": ["stdio", "streamable-http"],
+  "version": "0.3.0",
+  "description": "CI queue and worker diagnosis and confirmed operator actions",
+  "transports": [
+    "stdio",
+    "streamable-http"
+  ],
   "local": {
     "command": "spotci",
-    "args": ["mcp", "serve", "--stdio", "--profile", "dev"]
+    "args": [
+      "mcp",
+      "serve",
+      "--stdio",
+      "--profile",
+      "dev"
+    ]
   },
   "remote": {
     "path": "/mcp",
     "authorization": "oauth2",
-    "scopes": ["spotci.read"]
+    "scopes": [
+      "spotci.read"
+    ],
+    "optional_scopes": [
+      "spotci.write"
+    ]
   },
-  "tools": ["whoami", "doctor", "fleet_summary", "list_jobs", "explain_job", "get_timeline", "list_runners", "get_runner", "list_pools", "get_pool"],
-  "resources": ["spotci://status", "spotci://routing", "spotci://recovery"],
-  "prompts": ["queue_diagnosis", "interrupted_jobs", "safe_drain"]
+  "tools": [
+    "whoami",
+    "doctor",
+    "fleet_summary",
+    "list_jobs",
+    "explain_job",
+    "get_timeline",
+    "list_runners",
+    "get_runner",
+    "list_pools",
+    "get_pool",
+    "get_operation",
+    "list_audit_events",
+    "scale_pool",
+    "pause_pool",
+    "resume_pool",
+    "drain_runner",
+    "cancel_run",
+    "commit_operation"
+  ],
+  "resources": [
+    "spotci://status",
+    "spotci://routing",
+    "spotci://recovery"
+  ],
+  "prompts": [
+    "queue_diagnosis",
+    "interrupted_jobs",
+    "safe_drain"
+  ]
 }

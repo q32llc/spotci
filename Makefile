@@ -1,4 +1,4 @@
-.PHONY: test build bootstrap demo-job demo-selfhost demo-queue
+.PHONY: test build bootstrap demo-job demo-selfhost demo-queue demo-recovery
 
 test: test-release
 	go test -race ./...
@@ -37,3 +37,5 @@ release:
 demo-install: test-release
 	go test -race ./internal/diagnostics
 	python3 scripts/demo-install.py
+demo-recovery:
+	./scripts/demo-recovery.sh

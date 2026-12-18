@@ -17,26 +17,54 @@ var ErrNotFound = errors.New("job not found")
 var errBusy = errors.New("pool operation in progress")
 
 type worker struct {
-	InstanceID string
-	Name       string
-	Generation int64
-	RunnerName string
-	RunnerID   int64
-	Candidate  int64
-	Assigned   int64
-	Phase      string
-	Seen       time.Time
-	Events     []contract.Event
+	InstanceID         string
+	Name               string
+	Generation         int64
+	RunnerName         string
+	RunnerID           int64
+	Candidate          int64
+	Assigned           int64
+	Phase              string
+	DrainOperation     string
+	AbsentAt           time.Time
+	AbsentWhileRunning bool
+	Seen               time.Time
+	Events             []contract.Event
+}
+
+type poolPolicy struct {
+	Version        int64
+	Limit          int
+	ScaleExpiresAt time.Time
+	ScaleOperation string
+	Paused         bool
+}
+
+type recoveryCandidate struct {
+	Project      string
+	WorkerID     string
+	JobID        int64
+	RunID        int64
+	Attempt      int
+	DetectedAt   time.Time
+	RetryAttempt int
+	RerunJobIDs  []int64
+	Status       string
 }
 
 type state struct {
-	Active      map[int64]bool
-	ObservedAt  time.Time
-	Worker      *worker
-	Candidate   int64
-	RequestedAt time.Time
-	Lease       string
-	LeaseUntil  time.Time
+	Active            map[int64]bool
+	Workers           map[string]*worker
+	Requests          map[int64]time.Time
+	Policy            poolPolicy
+	PendingOperations map[string]bool
+	Recoveries        map[int64]recoveryCandidate
+	ObservedAt        time.Time
+	Worker            *worker
+	Candidate         int64
+	RequestedAt       time.Time
+	Lease             string
+	LeaseUntil        time.Time
 }
 
 type jobs interface {
@@ -44,6 +72,8 @@ type jobs interface {
 	Put(job contract.Job) error
 	GetWorker(name string) (worker, error)
 	PutWorker(worker) error
+	GetMeta(kind, key string, dst any) error
+	PutMeta(kind, key string, src any) error
 }
 
 type Store interface {
@@ -53,6 +83,8 @@ type Store interface {
 	ListJobs(context.Context, jobFilter, int, int64) ([]contract.Job, error)
 	ReadWorker(context.Context, string) (worker, error)
 	ListWorkers(context.Context, int, string) ([]worker, error)
+	GetMeta(context.Context, string, string, any) error
+	ListAudit(context.Context, auditFilter, int, string) ([]contract.OperationAudit, error)
 }
 
 type record struct {
@@ -83,10 +115,11 @@ func (s *Datastore) workerKey(name string) *datastore.Key {
 }
 
 type transactionJobs struct {
-	store   *Datastore
-	tx      *datastore.Transaction
-	pending map[int64]contract.Job
-	workers map[string]worker
+	store    *Datastore
+	tx       *datastore.Transaction
+	pending  map[int64]contract.Job
+	workers  map[string]worker
+	metadata map[string][]byte
 }
 
 func (j *transactionJobs) Get(id int64) (contract.Job, error) {
@@ -140,7 +173,8 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 		if st.Active == nil {
 			st.Active = map[int64]bool{}
 		}
-		j := &transactionJobs{store: s, tx: tx, pending: map[int64]contract.Job{}, workers: map[string]worker{}}
+		st.normalize()
+		j := &transactionJobs{store: s, tx: tx, pending: map[int64]contract.Job{}, workers: map[string]worker{}, metadata: map[string][]byte{}}
 		if err = fn(&st, j); err != nil {
 			return err
 		}
@@ -162,6 +196,12 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 				return err
 			}
 			if _, err = tx.Put(s.workerKey(name), &record{Data: data}); err != nil {
+				return err
+			}
+		}
+		for id, data := range j.metadata {
+			kind, key := splitMeta(id)
+			if _, err := tx.Put(s.metaKey(kind, key), &record{Data: data}); err != nil {
 				return err
 			}
 		}
@@ -196,12 +236,13 @@ type MemoryStore struct {
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{state: state{Active: map[int64]bool{}}, records: memoryJobs{Jobs: map[int64]contract.Job{}, Workers: map[string]worker{}}}
+	return &MemoryStore{state: state{Active: map[int64]bool{}}, records: memoryJobs{Jobs: map[int64]contract.Job{}, Workers: map[string]worker{}, Meta: map[string][]byte{}}}
 }
 
 type memoryJobs struct {
 	Jobs    map[int64]contract.Job
 	Workers map[string]worker
+	Meta    map[string][]byte
 }
 
 func (j memoryJobs) Get(id int64) (contract.Job, error) {
@@ -238,6 +279,10 @@ func (s *MemoryStore) Update(_ context.Context, fn func(*state, jobs) error) err
 	var j memoryJobs
 	if err = json.Unmarshal(data, &j); err != nil {
 		return err
+	}
+	st.normalize()
+	if j.Meta == nil {
+		j.Meta = map[string][]byte{}
 	}
 	if err = fn(&st, j); err != nil {
 		return err
@@ -280,4 +325,34 @@ func withLease(ctx context.Context, store Store, owner string, now time.Time, fn
 		return errors.Join(err, fmt.Errorf("release pool lease: %w", releaseErr))
 	}
 	return err
+}
+
+// Convert C1/C2 singleton state in place without losing an active worker.
+func (st *state) normalize() {
+	if st.Workers == nil {
+		st.Workers = map[string]*worker{}
+	}
+	if st.Requests == nil {
+		st.Requests = map[int64]time.Time{}
+	}
+	if st.Active == nil {
+		st.Active = map[int64]bool{}
+	}
+	if st.PendingOperations == nil {
+		st.PendingOperations = map[string]bool{}
+	}
+	if st.Recoveries == nil {
+		st.Recoveries = map[int64]recoveryCandidate{}
+	}
+	if st.Policy.Version == 0 {
+		st.Policy.Version = 1
+	}
+	if st.Worker != nil {
+		st.Workers[st.Worker.InstanceID] = st.Worker
+		st.Worker = nil
+	} else if st.Candidate != 0 && !st.RequestedAt.IsZero() {
+		st.Requests[st.Candidate] = st.RequestedAt
+	}
+	st.Candidate = 0
+	st.RequestedAt = time.Time{}
 }

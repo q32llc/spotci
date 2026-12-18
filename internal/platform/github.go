@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,12 +34,14 @@ type GitHub interface {
 	Job(context.Context, int64) (contract.Job, error)
 }
 type GitHubApp struct {
-	http    *http.Client
-	key     *rsa.PrivateKey
-	cfg     Config
-	mu      sync.Mutex
-	token   string
-	expires time.Time
+	http         *http.Client
+	key          *rsa.PrivateKey
+	cfg          Config
+	mu           sync.Mutex
+	token        string
+	expires      time.Time
+	writeToken   string
+	writeExpires time.Time
 }
 
 func NewGitHubApp(cfg Config) (*GitHubApp, error) {
@@ -165,4 +168,101 @@ func (a *GitHubApp) Job(ctx context.Context, id int64) (contract.Job, error) {
 		return contract.Job{}, err
 	}
 	return j.contract(a.cfg.InstallationID, a.cfg.Repository), nil
+}
+
+// Run operations are isolated from worker registration. Ordinary read and
+// runner requests continue to use the original least-privilege token.
+type runObservation struct {
+	ID         int64  `json:"id"`
+	Attempt    int    `json:"run_attempt"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+}
+type githubActions interface {
+	Run(context.Context, int64) (runObservation, error)
+	RunJobs(context.Context, int64, int) ([]contract.Job, error)
+	CancelRun(context.Context, int64) error
+	RerunJob(context.Context, int64) error
+}
+
+func (a *GitHubApp) actionsWrite(ctx context.Context) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.writeExpires.After(time.Now().Add(time.Minute)) {
+		return a.writeToken, nil
+	}
+	jwt, err := a.jwt(time.Now())
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		Token   string    `json:"token"`
+		Expires time.Time `json:"expires_at"`
+	}
+	endpoint := "https://api.github.com/app/installations/" + strconv.FormatInt(a.cfg.InstallationID, 10) + "/access_tokens"
+	err = request(ctx, a.http, http.MethodPost, endpoint, jwt, map[string]any{
+		"repositories": []string{a.cfg.Repository[strings.LastIndex(a.cfg.Repository, "/")+1:]},
+		"permissions":  map[string]string{"actions": "write"},
+	}, &out)
+	if err != nil {
+		return "", err
+	}
+	if out.Token == "" {
+		return "", errors.New("installation response missing Actions write token")
+	}
+	a.writeToken, a.writeExpires = out.Token, out.Expires
+	return out.Token, nil
+}
+func (a *GitHubApp) actionURL(path string) string {
+	return "https://api.github.com/repos/" + a.cfg.Repository + "/actions/" + path
+}
+func (a *GitHubApp) Run(ctx context.Context, id int64) (runObservation, error) {
+	token, err := a.access(ctx)
+	if err != nil {
+		return runObservation{}, err
+	}
+	var out runObservation
+	err = request(ctx, a.http, http.MethodGet, a.actionURL(fmt.Sprintf("runs/%d", id)), token, nil, &out)
+	return out, err
+}
+func (a *GitHubApp) RunJobs(ctx context.Context, id int64, attempt int) ([]contract.Job, error) {
+	token, err := a.access(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var jobs []contract.Job
+	for page := 1; page <= 10; page++ {
+		var out struct {
+			Jobs  []githubJob `json:"jobs"`
+			Total int         `json:"total_count"`
+		}
+		err = request(ctx, a.http, http.MethodGet, a.actionURL(fmt.Sprintf("runs/%d/attempts/%d/jobs?per_page=100&page=%d", id, attempt, page)), token, nil, &out)
+		if err != nil {
+			return nil, err
+		}
+		for _, j := range out.Jobs {
+			if j.RunID != id {
+				return nil, errors.New("GitHub returned a job from another run")
+			}
+			jobs = append(jobs, j.contract(a.cfg.InstallationID, a.cfg.Repository))
+		}
+		if len(jobs) >= out.Total || len(out.Jobs) < 100 {
+			return jobs, nil
+		}
+	}
+	return nil, errors.New("run exceeds bounded sibling enumeration")
+}
+func (a *GitHubApp) CancelRun(ctx context.Context, id int64) error {
+	token, err := a.actionsWrite(ctx)
+	if err != nil {
+		return err
+	}
+	return request(ctx, a.http, http.MethodPost, a.actionURL(fmt.Sprintf("runs/%d/cancel", id)), token, nil, nil)
+}
+func (a *GitHubApp) RerunJob(ctx context.Context, id int64) error {
+	token, err := a.actionsWrite(ctx)
+	if err != nil {
+		return err
+	}
+	return request(ctx, a.http, http.MethodPost, a.actionURL(fmt.Sprintf("jobs/%d/rerun", id)), token, nil, nil)
 }

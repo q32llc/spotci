@@ -72,6 +72,8 @@ bin/spotci mcp serve --stdio
 
 The CLI and local MCP server automatically refresh the saved operator identity credential. Login requests only `openid` and `email` scopes. The credential is owner-only and remains local. See [job lookup and operator authentication](docs/job-lookup.md). Automated CI uses GitHub App installation tokens and workload identity federation independently of operator login.
 
+To enable remote MCP, configure a Google Web OAuth client with the exact HTTPS callback `https://spotci-mcp-PROJECT_NUMBER.REGION.run.app/oauth/google/callback`. Store its downloaded Web client JSON as an enabled version of `spotci-mcp-google-oauth-client` in the project's Secret Manager. Run bootstrap with `ENABLE_REMOTE_MCP=1`; it prints the installation's MCP URL. The console's **Connect agent** page provides local and remote configuration. Remote sign-in requires the Google user configured for the installation. See the [agent connection guide](docs/agent/README.md).
+
 Keep the runner pool at zero when idle. The foundation retains the state and build buckets, registry, database, secrets and identities. Set a project-scoped billing budget and verify quota and idle costs before provisioning. Review the Terraform plan and the printed target before each deployment.
 
 ### GitHub App registration helper

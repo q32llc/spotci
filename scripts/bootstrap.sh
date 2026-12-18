@@ -120,6 +120,7 @@ PYBUILD
 fi
 setup_tf terraform/runtime runtime
 runtime_args=(-var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
+runtime_args+=(-var="operator_member=${OPERATOR_MEMBER:-}" -var="max_capacity=${MAX_CAPACITY:-2}")
 if [[ ${IAP_INITIAL_SETUP:-0} == 1 ]]; then
   # The service stays IAM-private and its application denies requests without IAP.
   apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var='enable_iap=false' -var="enable_remote_mcp=$remote_mcp"
