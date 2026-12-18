@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -310,5 +311,86 @@ func TestJobRefreshPreservesObservedAttempt(t *testing.T) {
 	observed, err := s.store.GetJob(ctx, 101)
 	if err != nil || observed.Attempt != 1 {
 		t.Fatalf("attempt lost: %+v, %v", observed, err)
+	}
+}
+
+func TestCompletedObservationRecoversReportedRunningTime(t *testing.T) {
+	s, _, _, _ := fixture()
+	ctx := context.Background()
+	queuedAt := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	startedAt := queuedAt.Add(30 * time.Second)
+	completedAt := startedAt.Add(5 * time.Second)
+	base := githubJob{ID: 101, RunID: 42, Attempt: 1, Status: "queued", CreatedAt: queuedAt}
+	if err := s.observeJob(ctx, base.contract(123, "team/private"), queuedAt.Add(time.Second), "github webhook"); err != nil {
+		t.Fatal(err)
+	}
+	base.Status, base.Conclusion, base.RunnerID, base.RunnerName = "completed", "success", 7, "runner"
+	base.StartedAt, base.CompletedAt = startedAt, completedAt
+	if err := s.observeJob(ctx, base.contract(123, "team/private"), completedAt.Add(time.Minute), "github webhook"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.observeJob(ctx, base.contract(123, "team/private"), completedAt.Add(2*time.Minute), "github API"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := s.store.GetJob(ctx, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != "completed" || job.Conclusion != "success" {
+		t.Fatalf("wrong conclusion: %+v", job)
+	}
+	if len(job.Events) != 3 {
+		t.Fatalf("expected 3 authoritative stages: %+v", job.Events)
+	}
+	for i, want := range []struct {
+		kind string
+		at   time.Time
+	}{{"queued", queuedAt}, {"running", startedAt}, {"finished", completedAt}} {
+		got := job.Events[i]
+		if got.Kind != want.kind || !got.At.Equal(want.at) || !strings.HasSuffix(got.Source, reportedTimeSuffix) {
+			t.Errorf("event %d: got %+v want %+v", i, got, want)
+		}
+	}
+}
+
+func TestLateInProgressAddsEvidenceWithoutRevivingJob(t *testing.T) {
+	s, p, _, _ := fixture()
+	ctx := context.Background()
+	queuedAt := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	startedAt, completedAt := queuedAt.Add(time.Minute), queuedAt.Add(2*time.Minute)
+	base := githubJob{ID: 101, RunID: 42, Attempt: 1, Status: "queued"}
+	if err := s.observeJob(ctx, base.contract(123, "team/private"), queuedAt, "github webhook"); err != nil {
+		t.Fatal(err)
+	}
+	base.Status, base.Conclusion, base.CompletedAt = "completed", "success", completedAt
+	if err := s.observeJob(ctx, base.contract(123, "team/private"), completedAt.Add(time.Second), "github webhook"); err != nil {
+		t.Fatal(err)
+	}
+	// Completion without an observed start does not manufacture running evidence.
+	job, err := s.store.GetJob(ctx, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(job.Events) != 2 {
+		t.Fatalf("premature running evidence: %+v", job.Events)
+	}
+	base.Status, base.Conclusion, base.RunnerID, base.RunnerName, base.StartedAt = "in_progress", "", 7, "runner", startedAt
+	for i := 0; i < 2; i++ {
+		if err := s.observeJob(ctx, base.contract(123, "team/private"), completedAt.Add(time.Minute), "github webhook"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	job, err = s.store.GetJob(ctx, 101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.Status != "completed" || job.Conclusion != "success" || job.RunnerID != 7 || len(job.Events) != 3 || job.Events[1].Kind != "running" || !job.Events[1].At.Equal(startedAt) {
+		t.Fatalf("wrong late observation: %+v", job)
+	}
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if p.obs.Target != 0 || len(p.resizes) != 0 {
+		t.Fatal("late in-progress revived terminal demand")
 	}
 }

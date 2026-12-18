@@ -224,15 +224,6 @@ verify_worker_job "$relay" 'Core build on SpotCI' success core-main "$CORE_SHA"
 jq -n --arg core "$CORE_SHA" --arg enterprise "$ENTERPRISE_SHA" --argjson core_run "$core_run" --argjson enterprise_run "$enterprise_run" \
   '{core_sha:$core,enterprise_sha:$enterprise,core_check_run:$core_run,enterprise_check_run:$enterprise_run,backend:"SpotCI",automatic_main_pushes:true}' > "$output/main-builds.json"
 
-# An isolated, intentionally failing workflow must produce an actual failed
-# check on a real SpotCI worker, with its worker and registration removed.
-smoke_created=1
-gh workflow run smoke.yml -R "$GITHUB_REPOSITORY" --ref main \
-  -f "request_id=$request-failure" -f force_failure=true >&2
-smoke_run=$(wait_title smoke.yml "Smoke ($request-failure)")
-smoke_state=$(wait_run "$GITHUB_REPOSITORY" "$smoke_run" failure)
-verify_worker_job "$smoke_run" 'Smoke on SpotCI' failure failing-smoke "$(jq -r .headSha <<< "$smoke_state")"
-
 if [[ "${RUN_RECOVERY_DRILL:-0}" == 1 ]]; then
   # The explicit destructive drill is limited to the dedicated pilot project
   # and requires a presently idle fleet plus matching hosted recovery settings.
@@ -309,4 +300,16 @@ jq -n --arg project "$PROJECT" --arg region "$REGION" --arg recovery_sha "$recov
   outage_at:$outage_at,restored_at:$restored_at,recovery_run_id:$recovery_run,
   recovery_relay_run_id:$relay_run,hosted_recovery:true,green_post_recovery_spotci:true
 }' > "$output/outage.json"
+
+# Exercise the deliberately failing fixture on the restored installation.
+# Require a real failed check and complete worker, disk and registration
+# retirement, after the successful post-recovery relay.
+smoke_created=1
+gh workflow run smoke.yml -R "$GITHUB_REPOSITORY" --ref main \
+  -f "request_id=$request-failure" -f force_failure=true >&2
+smoke_run=$(wait_title smoke.yml "Smoke ($request-failure)")
+smoke_state=$(wait_run "$GITHUB_REPOSITORY" "$smoke_run" failure)
+jq -e --arg completed "$(jq -r .updatedAt <<< "$post_state")" \
+  '.event=="workflow_dispatch" and .headBranch=="main" and .createdAt >= $completed' <<< "$smoke_state" >/dev/null
+verify_worker_job "$smoke_run" 'Smoke on SpotCI' failure failing-smoke "$(jq -r .headSha <<< "$smoke_state")"
 printf 'Self-host main builds, isolated failure and hosted recovery verified in %s\n' "$output"

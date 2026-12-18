@@ -8,8 +8,7 @@ The demo accepts the exact SHA from each repository's trusted automatic
 main-push check. It finds those checks and the associated private core relay,
 requires successful execution by real SpotCI runners, and matches both jobs to
 their durable lifecycle and retirement records. It verifies that the capped
-pool, job disks and registrations are empty, then dispatches an isolated
-intentionally failing smoke fixture and verifies the failed step and teardown.
+pool, job disks and registrations are empty before exercising hosted recovery.
 
 The automatic public main check uses a separate private GitHub App installed
 on the private relay repository only, with repository Actions write and
@@ -26,7 +25,9 @@ to authorize deletion of the pilot's controller service. The demo verifies the
 recovery environment targets the selected installation before deletion, then
 dispatches the independent GitHub-hosted recovery workflow. It confirms the
 restored controller, deployed revision and a subsequent green SpotCI relay
-with complete retirement evidence.
+with complete retirement evidence. It then dispatches an isolated,
+intentionally failing smoke fixture on the restored installation and verifies
+the failed step and teardown.
 
 ```sh
 make demo-selfhost \

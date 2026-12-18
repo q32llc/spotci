@@ -219,7 +219,20 @@ type githubJob struct {
 }
 
 func (j githubJob) contract(installation int64, repository string) contract.Job {
-	return contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
+	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
+	// Preserve GitHub's lifecycle timestamps across the webhook and API paths.
+	// A completed job can supply execution evidence even if its in-progress
+	// delivery was missed. A skipped or unassigned job does not establish a run.
+	if j.Status == "queued" && !j.CreatedAt.IsZero() {
+		job.Events = append(job.Events, contract.Event{Kind: "queued", At: j.CreatedAt})
+	}
+	if rank(j.Status) >= 2 && (j.RunnerID != 0 || j.RunnerName != "") && !j.StartedAt.IsZero() {
+		job.Events = append(job.Events, contract.Event{Kind: "running", At: j.StartedAt})
+	}
+	if j.Status == "completed" && !j.CompletedAt.IsZero() {
+		job.Events = append(job.Events, contract.Event{Kind: "finished", At: j.CompletedAt, Detail: j.Conclusion})
+	}
+	return job
 }
 func hasLabel(labels []string, label string) bool {
 	for _, l := range labels {
@@ -319,19 +332,84 @@ func addEvent(events []contract.Event, kind string, at time.Time, source, detail
 	sort.SliceStable(events, func(i, j int) bool { return events[i].At.Before(events[j].At) })
 	return events
 }
+
+// GitHub's reported event time takes precedence over an earlier receipt-only
+// observation. There is one event per authoritative GitHub job stage.
+const reportedTimeSuffix = " reported time"
+
+func mergeStage(events []contract.Event, fact contract.Event) []contract.Event {
+	for i, event := range events {
+		if event.Kind != fact.Kind {
+			continue
+		}
+		if strings.HasSuffix(fact.Source, reportedTimeSuffix) && !strings.HasSuffix(event.Source, reportedTimeSuffix) {
+			if fact.Detail == "" {
+				fact.Detail = event.Detail
+			}
+			events[i] = fact
+			sort.SliceStable(events, func(i, j int) bool { return events[i].At.Before(events[j].At) })
+		}
+		return events
+	}
+	return addEvent(events, fact.Kind, fact.At, fact.Source, fact.Detail)
+}
+
+func githubStageFacts(in contract.Job, at time.Time, source string) []contract.Event {
+	var facts []contract.Event
+	for _, evidence := range in.Events {
+		if evidence.At.IsZero() || (evidence.Kind != "queued" && evidence.Kind != "running" && evidence.Kind != "finished") {
+			continue
+		}
+		evidence.Source = source + reportedTimeSuffix
+		evidence.At = evidence.At.UTC()
+		facts = append(facts, evidence)
+	}
+	kind := in.Status
+	if kind == "in_progress" {
+		kind = "running"
+	}
+	if kind == "completed" {
+		kind = "finished"
+	}
+	if rank(in.Status) == 0 {
+		return facts
+	}
+	for _, fact := range facts {
+		if fact.Kind == kind {
+			return facts
+		}
+	}
+	return append(facts, contract.Event{Kind: kind, At: at.UTC(), Source: source, Detail: in.Conclusion})
+}
+
 func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, source string) error {
+	facts := githubStageFacts(in, at, source)
 	return s.store.Update(ctx, func(st *state, j jobs) error {
+		in := in
 		old, err := j.Get(in.ID)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
-		}
-		if rank(old.Status) > rank(in.Status) {
-			return nil
 		}
 		if old.ID != 0 && (old.RunID != in.RunID || (old.Attempt != 0 && in.Attempt != 0 && old.Attempt != in.Attempt) || !strings.EqualFold(old.Repository, in.Repository)) {
 			return errors.New("job identity changed")
 		}
 		if old.ID != 0 {
+			// Out-of-order observations can contribute missing lifecycle evidence
+			// and runner identity, without reviving terminal demand or changing
+			// a known conclusion or assignment.
+			if rank(old.Status) > rank(in.Status) {
+				in.Status = old.Status
+				in.Conclusion = old.Conclusion
+				if old.RunnerID != 0 {
+					in.RunnerID = old.RunnerID
+				}
+				if old.RunnerName != "" {
+					in.RunnerName = old.RunnerName
+				}
+			}
+			if old.Status == "completed" && old.Conclusion != "" {
+				in.Conclusion = old.Conclusion
+			}
 			if in.Attempt == 0 {
 				in.Attempt = old.Attempt
 			}
@@ -356,16 +434,14 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			if in.Conclusion == "" {
 				in.Conclusion = old.Conclusion
 			}
+		} else {
+			in.Events = nil
 		}
-		if rank(in.Status) > rank(old.Status) {
-			kind := in.Status
-			if kind == "in_progress" {
-				kind = "running"
+		for _, fact := range facts {
+			if fact.Kind == "finished" {
+				fact.Detail = in.Conclusion
 			}
-			if kind == "completed" {
-				kind = "finished"
-			}
-			in.Events = addEvent(in.Events, kind, at, source, in.Conclusion)
+			in.Events = mergeStage(in.Events, fact)
 		}
 		if in.RunnerName != "" && rank(in.Status) >= 2 {
 			if wr := st.Worker; wr != nil && wr.RunnerName == in.RunnerName {
