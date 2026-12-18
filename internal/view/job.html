@@ -22,6 +22,7 @@
 <p class="meta">{{.Job.Repository}} · Run {{.Job.RunID}} · Attempt {{.Job.Attempt}}</p>
 {{if .Job.GitHubURL}}<a class="button secondary" href="{{.Job.GitHubURL}}">Open in GitHub ↗</a>{{end}}
 </section>
+{{if .Job.Execution}}<section class="card" id="execution"><h2>Executor</h2><p><strong>{{.Job.Execution.Mode}}</strong> · {{.Job.Execution.Reason}}</p>{{if .Job.Execution.SlotID}}<p>Slot {{.Job.Execution.SlotID}} · Generation {{.Job.Execution.Generation}}</p>{{end}}{{if .Job.Execution.MemoryLimitMiB}}<p>CPU limit {{.Job.Execution.CPULimitMillis}} millicores · Memory limit {{.Job.Execution.MemoryLimitMiB}} MiB</p>{{end}}{{if .Job.Execution.DurationMillis}}<p>Duration {{.Job.Execution.DurationMillis}} ms · CPU time {{.Job.Execution.CPUTimeMillis}} ms · Peak memory {{.Job.Execution.PeakMemoryMiB}} MiB</p><p>Estimated cost {{.Job.Execution.EstimatedCostMicros}} micro-USD · {{.Job.Execution.CostAssumption}}{{if not .Job.Execution.MeasurementsComplete}} · Measurements incomplete{{end}}</p>{{end}}</section>{{end}}
 <section class="card" id="explanation">
 <h2>What's happening</h2>
 {{if .Explanation}}<p><strong>{{.Explanation.message}}</strong></p><p>{{.Explanation.next_step}}</p>

@@ -85,3 +85,7 @@ python3 scripts/register-github-app.py --project my-ci-project --org my-org \
 ```
 
 The result file contains the App ID and slug. To configure the independent hosted recovery identity, run `scripts/setup-recovery.sh` with `PROJECT` and `GITHUB_REPOSITORY` set, then configure the private workflow environment with the printed provider and service account.
+
+## Job executors
+
+See [disposable VM and opt-in container execution](docs/executors.md) for executor requirements, isolated Docker builds and shared host configuration.

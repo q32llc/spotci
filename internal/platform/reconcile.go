@@ -37,7 +37,7 @@ func (s *Server) snapshot(ctx context.Context) (poolView, error) {
 }
 func (v poolView) queued() int64 {
 	for _, job := range v.Active {
-		if job.Status == "queued" {
+		if job.Status == "queued" && (job.Execution == nil || job.Execution.Mode == "disposable_vm") {
 			return job.ID
 		}
 	}
@@ -77,6 +77,12 @@ func (s *Server) reconcile(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	if err = s.resolveExecutionChoices(ctx); err != nil {
+		return err
+	}
+	if err = s.reconcileContainerHost(ctx); err != nil {
+		return err
 	}
 	view, err = s.snapshot(ctx)
 	if err != nil {
@@ -297,7 +303,20 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		if err != nil {
 			return out, err
 		}
-		registration, err := s.github.Register(ctx, name)
+		var registration Registration
+		candidate, candidateErr := s.store.GetJob(ctx, wr.Candidate)
+		if candidateErr != nil {
+			return out, candidateErr
+		}
+		if candidate.Execution != nil && candidate.Execution.RouteLabel != "" {
+			routed, ok := s.github.(routedGitHub)
+			if !ok {
+				return out, errors.New("route-specific disposable VM registration unavailable")
+			}
+			registration, err = routed.RegisterVMRoute(ctx, name, candidate.Execution.RouteLabel)
+		} else {
+			registration, err = s.github.Register(ctx, name)
+		}
 		if err != nil {
 			slog.Warn("JIT registration failed", "error", err)
 			out.Action = "retire"

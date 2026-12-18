@@ -3,7 +3,12 @@ set -euo pipefail
 # Only the privileged supervisor can request the VM identity or metadata.
 # The job account has no sudo or Docker group, and cannot change these rules.
 uid=$(id -u spotci-runner)
-iptables -w -C OUTPUT -d 169.254.0.0/16 -m owner --uid-owner "$uid" -j REJECT 2>/dev/null ||
-    iptables -w -I OUTPUT 1 -d 169.254.0.0/16 -m owner --uid-owner "$uid" -j REJECT
-ip6tables -w -C OUTPUT -d fd20:ce::254/128 -m owner --uid-owner "$uid" -j REJECT 2>/dev/null ||
-    ip6tables -w -I OUTPUT 1 -d fd20:ce::254/128 -m owner --uid-owner "$uid" -j REJECT
+# Rootless Docker maps container users to the runner UID and its subordinate
+# UID ranges. Deny metadata for every mapped identity, including rootless helpers.
+mapfile -t ranges < <(awk -F: '$1=="spotci-runner" {print $2 "-" ($2+$3-1)}' /etc/subuid)
+for owner in "$uid" "${ranges[@]}"; do
+    iptables -w -C OUTPUT -d 169.254.0.0/16 -m owner --uid-owner "$owner" -j REJECT 2>/dev/null ||
+        iptables -w -I OUTPUT 1 -d 169.254.0.0/16 -m owner --uid-owner "$owner" -j REJECT
+    ip6tables -w -C OUTPUT -d fd20:ce::254/128 -m owner --uid-owner "$owner" -j REJECT 2>/dev/null ||
+        ip6tables -w -I OUTPUT 1 -d fd20:ce::254/128 -m owner --uid-owner "$owner" -j REJECT
+done

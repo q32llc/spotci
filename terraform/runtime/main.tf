@@ -20,6 +20,10 @@ variable "github_app_id" { type = string }
 variable "github_installation_id" { type = string }
 variable "github_runner_group_id" { type = string }
 variable "viewer_member" { type = string }
+variable "container_config" {
+  type    = string
+  default = ""
+}
 variable "enable_iap" {
   type    = bool
   default = true
@@ -45,21 +49,22 @@ locals {
   console_audience = "/projects/${local.project_number}/locations/${var.region}/services/spotci-console"
   accounts         = { for role in ["webhook", "controller", "worker", "tasks", "console", "mcp"] : role => "spotci-${role}@${var.project}.iam.gserviceaccount.com" }
   common_env = {
-    PROJECT_ID             = var.project
-    REGION                 = var.region
-    POOL_NAME              = "spotci-workers"
-    GITHUB_ORG             = var.github_org
-    GITHUB_REPOSITORY      = var.github_repository
-    GITHUB_APP_ID          = var.github_app_id
-    GITHUB_INSTALLATION_ID = var.github_installation_id
-    GITHUB_RUNNER_GROUP_ID = var.github_runner_group_id
-    CONTROLLER_URL         = local.controller_url
-    TASK_QUEUE             = "spotci-reconcile"
-    TASK_SERVICE_ACCOUNT   = local.accounts.tasks
-    WORKER_SERVICE_ACCOUNT = local.accounts.worker
-    API_SERVICE_ACCOUNT    = local.accounts.console
-    MCP_SERVICE_ACCOUNT    = var.enable_remote_mcp ? local.accounts.mcp : ""
-    HISTORY_BUCKET         = "${var.project}-spotci-history"
+    PROJECT_ID              = var.project
+    REGION                  = var.region
+    POOL_NAME               = "spotci-workers"
+    GITHUB_ORG              = var.github_org
+    GITHUB_REPOSITORY       = var.github_repository
+    GITHUB_APP_ID           = var.github_app_id
+    GITHUB_INSTALLATION_ID  = var.github_installation_id
+    GITHUB_RUNNER_GROUP_ID  = var.github_runner_group_id
+    CONTROLLER_URL          = local.controller_url
+    TASK_QUEUE              = "spotci-reconcile"
+    TASK_SERVICE_ACCOUNT    = local.accounts.tasks
+    WORKER_SERVICE_ACCOUNT  = local.accounts.worker
+    API_SERVICE_ACCOUNT     = local.accounts.console
+    MCP_SERVICE_ACCOUNT     = var.enable_remote_mcp ? local.accounts.mcp : ""
+    HISTORY_BUCKET          = "${var.project}-spotci-history"
+    SPOTCI_CONTAINER_CONFIG = var.container_config
   }
 }
 
@@ -116,6 +121,13 @@ resource "google_cloud_run_v2_service_iam_member" "controller" {
   name     = google_cloud_run_v2_service.controller["controller"].name
   role     = "roles/run.invoker"
   member   = "serviceAccount:${local.accounts[each.key]}"
+}
+resource "google_cloud_run_v2_service_iam_member" "container_host" {
+  count    = try(jsondecode(var.container_config).enabled, false) ? 1 : 0
+  location = var.region
+  name     = google_cloud_run_v2_service.controller["controller"].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${try(jsondecode(var.container_config).service_account, "")}"
 }
 resource "google_cloud_run_v2_service" "console" {
   name                = "spotci-console"
@@ -305,3 +317,75 @@ output "webhook_url" { value = "${google_cloud_run_v2_service.controller["webhoo
 output "controller_url" { value = local.controller_url }
 output "console_url" { value = google_cloud_run_v2_service.console.uri }
 output "mcp_url" { value = var.enable_remote_mcp ? "${local.mcp_origin}/mcp" : null }
+
+# Optional independently managed shared executor host. The default installation
+# creates no container host or additional compute capacity.
+variable "container_host_image" {
+  type    = string
+  default = ""
+}
+locals {
+  container_managed = try(jsondecode(var.container_config).enabled && jsondecode(var.container_config).managed_pool != null, false)
+  container_pool    = try(jsondecode(var.container_config).managed_pool, null)
+}
+resource "google_compute_instance_template" "container_host" {
+  count        = local.container_managed ? 1 : 0
+  name_prefix  = "spotci-container-host-"
+  machine_type = local.container_pool.machine_type
+  region       = var.region
+  disk {
+    source_image = var.container_host_image
+    boot         = true
+    auto_delete  = true
+    disk_size_gb = 50
+    disk_type    = "pd-balanced"
+  }
+  network_interface {
+    subnetwork = "projects/${var.project}/regions/${var.region}/subnetworks/spotci-workers"
+    access_config {}
+  }
+  metadata = {
+    "spotci-controller-url"  = local.controller_url
+    "block-project-ssh-keys" = "true"
+  }
+  scheduling {
+    provisioning_model          = "SPOT"
+    preemptible                 = true
+    automatic_restart           = false
+    on_host_maintenance         = "TERMINATE"
+    instance_termination_action = "STOP"
+  }
+  service_account {
+    email  = jsondecode(var.container_config).service_account
+    scopes = ["cloud-platform"]
+  }
+  shielded_instance_config {
+    enable_secure_boot          = true
+    enable_vtpm                 = true
+    enable_integrity_monitoring = true
+  }
+  lifecycle {
+    create_before_destroy = true
+    precondition {
+      condition     = var.container_host_image != "" && local.container_pool.region == var.region && local.container_pool.name != "spotci-workers"
+      error_message = "A separate pinned container host image and distinct primary-region pool are required."
+    }
+  }
+  labels = { spotci = "container-host" }
+}
+resource "google_compute_region_instance_group_manager" "container_host" {
+  count                     = local.container_managed ? 1 : 0
+  name                      = local.container_pool.name
+  base_instance_name        = "spotci-container-host"
+  region                    = var.region
+  distribution_policy_zones = [var.zone]
+  target_size               = 0
+  version { instance_template = google_compute_instance_template.container_host[0].self_link }
+  update_policy {
+    type                  = "OPPORTUNISTIC"
+    minimal_action        = "REPLACE"
+    max_surge_fixed       = 0
+    max_unavailable_fixed = 1
+  }
+  lifecycle { ignore_changes = [target_size] }
+}

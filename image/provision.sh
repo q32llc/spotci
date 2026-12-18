@@ -10,6 +10,7 @@ curl --fail --silent --show-error --location --retry 3 --output runner.tar.gz   
 echo "$RUNNER_SHA256  runner.tar.gz" | sha256sum --check
 useradd --create-home --shell /bin/bash spotci-runner
 usermod --lock spotci-runner
+./install-rootless-docker.sh
 install -d -m 0755 -o spotci-runner -g spotci-runner /opt/actions-runner
 tar --extract --gzip --file runner.tar.gz --directory /opt/actions-runner
 chown -R spotci-runner:spotci-runner /opt/actions-runner

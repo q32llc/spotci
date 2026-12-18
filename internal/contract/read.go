@@ -10,28 +10,29 @@ const (
 )
 
 type JobSummary struct {
-	ID             int64      `json:"id"`
-	InstallationID int64      `json:"installation_id"`
-	Repository     string     `json:"repository"`
-	RunID          int64      `json:"run_id"`
-	Attempt        int        `json:"attempt"`
-	SHA            string     `json:"sha"`
-	Ref            string     `json:"ref,omitempty"`
-	Name           string     `json:"name"`
-	Status         string     `json:"status"`
-	Conclusion     string     `json:"conclusion,omitempty"`
-	GitHubURL      string     `json:"github_url"`
-	RunnerID       int64      `json:"runner_id,omitempty"`
-	RunnerName     string     `json:"runner_name,omitempty"`
-	InstanceID     string     `json:"instance_id,omitempty"`
-	Generation     int64      `json:"generation,omitempty"`
-	Pool           string     `json:"pool"`
-	QueuedAt       *time.Time `json:"queued_at,omitempty"`
-	StartedAt      *time.Time `json:"started_at,omitempty"`
-	FinishedAt     *time.Time `json:"finished_at,omitempty"`
-	WaitSeconds    *int64     `json:"wait_seconds,omitempty"`
-	ObservedAt     *time.Time `json:"observed_at,omitempty"`
-	ConsoleURL     string     `json:"console_url"`
+	ID             int64          `json:"id"`
+	InstallationID int64          `json:"installation_id"`
+	Repository     string         `json:"repository"`
+	RunID          int64          `json:"run_id"`
+	Attempt        int            `json:"attempt"`
+	SHA            string         `json:"sha"`
+	Ref            string         `json:"ref,omitempty"`
+	Name           string         `json:"name"`
+	Status         string         `json:"status"`
+	Conclusion     string         `json:"conclusion,omitempty"`
+	GitHubURL      string         `json:"github_url"`
+	RunnerID       int64          `json:"runner_id,omitempty"`
+	RunnerName     string         `json:"runner_name,omitempty"`
+	InstanceID     string         `json:"instance_id,omitempty"`
+	Generation     int64          `json:"generation,omitempty"`
+	Pool           string         `json:"pool"`
+	QueuedAt       *time.Time     `json:"queued_at,omitempty"`
+	StartedAt      *time.Time     `json:"started_at,omitempty"`
+	FinishedAt     *time.Time     `json:"finished_at,omitempty"`
+	WaitSeconds    *int64         `json:"wait_seconds,omitempty"`
+	ObservedAt     *time.Time     `json:"observed_at,omitempty"`
+	ConsoleURL     string         `json:"console_url"`
+	Execution      *ExecutionInfo `json:"execution,omitempty"`
 }
 
 type Pool struct {

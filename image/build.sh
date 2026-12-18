@@ -15,7 +15,13 @@ build_id=$3
 gcloud=${GCLOUD:-gcloud}
 subnet=${IMAGE_SUBNETWORK:-default}
 repo=$(cd "$(dirname "$0")/.." && pwd)
+executor=${IMAGE_EXECUTOR:-vm}
+[[ "$executor" == vm || "$executor" == container ]] || { echo 'Unknown image executor' >&2; exit 2; }
 name="spotci-worker-$build_id"
+if [[ "$executor" == container ]]; then
+    : "${CONTAINER_RUNNER_IMAGES:?newline-delimited public digest-pinned container runner images required}"
+    name="spotci-container-host-$build_id"
+fi
 # An existing, immutable image with the selected build ID is safe to reuse.
 if image=$("$gcloud" compute images describe "$name" --project "$project" --format=value\(selfLink\) 2>/dev/null); then
     printf '%s\n' "$image"
@@ -54,8 +60,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 cd "$repo"
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o "$directory/spotci-supervisor" ./cmd/supervisor
-cp image/{provision.sh,runner.env,spotci-supervisor.service,spotci-worker-isolate} "$directory"
-tar -C "$directory" -czf "$directory/bundle.tar.gz" provision.sh runner.env spotci-supervisor.service spotci-worker-isolate spotci-supervisor
+if [[ "$executor" == container ]]; then
+    cp image/container-host-provision.sh "$directory/provision.sh"
+    cp image/spotci-container-host.service "$directory/"
+    printf '%s\n' "$CONTAINER_RUNNER_IMAGES" > "$directory/container-images.txt"
+    tar -C "$directory" -czf "$directory/bundle.tar.gz" provision.sh spotci-container-host.service container-images.txt spotci-supervisor
+else
+    cp image/{provision.sh,runner.env,spotci-supervisor.service,spotci-worker-isolate,install-rootless-docker.sh} "$directory"
+    tar -C "$directory" -czf "$directory/bundle.tar.gz" provision.sh runner.env spotci-supervisor.service spotci-worker-isolate install-rootless-docker.sh spotci-supervisor
+fi
 sha=$(sha256sum "$directory/bundle.tar.gz" | cut -d' ' -f1)
 "$gcloud" storage cp "$directory/bundle.tar.gz" "$uri" --project "$project" >&2
 bundle_uploaded=1

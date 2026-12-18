@@ -23,6 +23,7 @@ import (
 
 type Config struct {
 	Mode, Project, Region, Pool, Org, Repository, AppID, PrivateKeyFile, WebhookSecretFile, ControllerURL, Queue, TaskSA, WorkerSA, APISA, MCPSA string
+	Containers                                                                                                                                   ContainerConfig
 	InstallationID, RunnerGroupID                                                                                                                int64
 }
 
@@ -30,11 +31,19 @@ func ConfigFromEnv() (Config, error) {
 	c := Config{Mode: os.Getenv("MODE"), Project: os.Getenv("PROJECT_ID"), Region: os.Getenv("REGION"), Pool: os.Getenv("POOL_NAME"), Org: os.Getenv("GITHUB_ORG"), Repository: os.Getenv("GITHUB_REPOSITORY"), AppID: os.Getenv("GITHUB_APP_ID"), PrivateKeyFile: os.Getenv("GITHUB_PRIVATE_KEY_FILE"), WebhookSecretFile: os.Getenv("GITHUB_WEBHOOK_SECRET_FILE"), ControllerURL: strings.TrimRight(os.Getenv("CONTROLLER_URL"), "/"), Queue: os.Getenv("TASK_QUEUE"), TaskSA: os.Getenv("TASK_SERVICE_ACCOUNT"), WorkerSA: os.Getenv("WORKER_SERVICE_ACCOUNT"), APISA: os.Getenv("API_SERVICE_ACCOUNT"), MCPSA: os.Getenv("MCP_SERVICE_ACCOUNT")}
 	c.InstallationID, _ = strconv.ParseInt(os.Getenv("GITHUB_INSTALLATION_ID"), 10, 64)
 	c.RunnerGroupID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUNNER_GROUP_ID"), 10, 64)
+	var err error
+	c.Containers, err = parseContainerConfig(os.Getenv("SPOTCI_CONTAINER_CONFIG"), c.Repository, c.RunnerGroupID)
+	if err != nil {
+		return c, err
+	}
 	if c.Mode != "controller" && c.Mode != "webhook" {
 		return c, errors.New("MODE must be controller or webhook")
 	}
 	if c.Project == "" || c.Region == "" || c.Pool == "" || c.ControllerURL == "" || c.Queue == "" || c.TaskSA == "" || c.InstallationID <= 0 || c.Org == "" || !strings.HasPrefix(strings.ToLower(c.Repository), strings.ToLower(c.Org)+"/") {
 		return c, errors.New("missing or invalid required installation settings")
+	}
+	if c.Containers.Enabled && c.Containers.ServiceAccount == c.WorkerSA {
+		return c, errors.New("container hosts require a distinct service account")
 	}
 	if c.Mode == "controller" && (c.WorkerSA == "" || c.APISA == "" || c.AppID == "" || c.PrivateKeyFile == "" || c.RunnerGroupID <= 0) {
 		return c, errors.New("missing controller settings")
@@ -68,14 +77,15 @@ func googleIdentity(ctx context.Context, token, audience string) (identity, erro
 }
 
 type Server struct {
-	cfg           Config
-	store         Store
-	provider      Provider
-	github        GitHub
-	dispatcher    Dispatcher
-	webhookSecret []byte
-	verify        verifyIdentity
-	now           func() time.Time
+	cfg               Config
+	store             Store
+	provider          Provider
+	containerProvider Provider
+	github            GitHub
+	dispatcher        Dispatcher
+	webhookSecret     []byte
+	verify            verifyIdentity
+	now               func() time.Time
 }
 
 func NewServer(ctx context.Context, cfg Config) (*Server, error) {
@@ -88,6 +98,19 @@ func NewServer(ctx context.Context, cfg Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{cfg: cfg, store: store, provider: cloud, dispatcher: cloud, verify: googleIdentity, now: time.Now}
+	if cfg.Mode == "controller" && cfg.Containers.Enabled && cfg.Containers.ManagedPool != nil {
+		managed := cfg.Containers.ManagedPool
+		if managed.Region != cfg.Region || managed.Name == cfg.Pool {
+			return nil, errors.New("managed container hosts require a distinct primary-region pool")
+		}
+		containerCfg := cfg
+		containerCfg.Pool = managed.Name
+		containerCfg.Region = managed.Region
+		s.containerProvider, err = NewGCP(ctx, containerCfg)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if cfg.Mode == "webhook" {
 		s.webhookSecret, err = os.ReadFile(cfg.WebhookSecretFile)
 		if err != nil {
@@ -116,6 +139,7 @@ func (s *Server) Handler() http.Handler {
 	} else {
 		mux.HandleFunc("POST "+contract.ReconcilePath, s.reconcileHTTP)
 		mux.HandleFunc("POST "+contract.WorkerPath, s.workerHTTP)
+		mux.HandleFunc("POST "+contract.ContainerWorkerPath, s.containerHTTP)
 		mux.HandleFunc("GET "+contract.JobsPath+"{id}", s.jobHTTP)
 		mux.HandleFunc("GET "+contract.FleetPath, s.readHandler(s.fleetHTTP))
 		mux.HandleFunc("GET /v1/doctor", s.readHandler(s.fleetHTTP))
@@ -210,6 +234,9 @@ func (s *Server) jobHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "job unavailable")
 		return
 	}
+	if job.Execution == nil {
+		job.Execution = initialExecution(job.Labels)
+	}
 	writeJSON(w, job)
 }
 
@@ -232,7 +259,7 @@ type githubJob struct {
 }
 
 func (j githubJob) contract(installation int64, repository string) contract.Job {
-	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Ref: j.HeadBranch, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
+	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Ref: j.HeadBranch, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName, Labels: append([]string(nil), j.Labels...)}
 	// Preserve GitHub's lifecycle timestamps across the webhook and API paths.
 	// A completed job can supply execution evidence even if its in-progress
 	// delivery was missed. A skipped or unassigned job does not establish a run.
@@ -299,7 +326,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "installation denied")
 		return
 	}
-	if !hook.Repository.Private || !strings.EqualFold(hook.Repository.FullName, s.cfg.Repository) || !hasLabel(hook.Job.Labels, "spotci") || !hasLabel(hook.Job.Labels, "self-hosted") {
+	if !hook.Repository.Private || !strings.EqualFold(hook.Repository.FullName, s.cfg.Repository) || (!hasLabel(hook.Job.Labels, "spotci") && containerRouteLabel(hook.Job.Labels) == "") || !hasLabel(hook.Job.Labels, "self-hosted") {
 		w.WriteHeader(204)
 		return
 	}
@@ -432,6 +459,10 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 				in.Attempt = old.Attempt
 			}
 			in.Events = old.Events
+			in.Execution = old.Execution
+			if len(in.Labels) == 0 {
+				in.Labels = old.Labels
+			}
 			in.InstanceID = old.InstanceID
 			in.Generation = old.Generation
 			if in.Ref == "" {
@@ -457,6 +488,7 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			}
 		} else {
 			in.Events = nil
+			in.Execution = initialExecution(in.Labels)
 		}
 		for _, fact := range facts {
 			if fact.Kind == "finished" {
@@ -465,7 +497,9 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			in.Events = mergeStage(in.Events, fact)
 		}
 		if in.RunnerName != "" && rank(in.Status) >= 2 {
-			if wr := st.Worker; wr != nil && wr.RunnerName == in.RunnerName {
+			if associateContainer(st, &in, at) {
+				// Container registrations are fenced to the selected host and slot generation.
+			} else if wr := st.Worker; wr != nil && wr.RunnerName == in.RunnerName {
 				if associateWorker(&in, wr) && in.Status == "completed" {
 					wr.Phase = "retire"
 				}

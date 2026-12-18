@@ -1,0 +1,18 @@
+[Unit]
+Description=SpotCI isolated container host supervisor
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+Environment=SPOTCI_SHARED_CONTAINER_HOST=1
+ExecStart=/usr/local/sbin/spotci-supervisor
+Restart=always
+RestartSec=3
+KillMode=control-group
+TimeoutStopSec=150
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

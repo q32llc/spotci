@@ -107,7 +107,15 @@ PYBUILD
   exit 0
 fi
 setup_tf terraform/runtime runtime
-runtime_args=(-var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
+if [[ -n ${SPOTCI_CONTAINER_CONFIG:-} ]] && jq -e '.enabled == true and .managed_pool != null' <<< "$SPOTCI_CONTAINER_CONFIG" >/dev/null; then
+  : "${SPOTCI_CONTAINER_HOST_IMAGE:?set immutable container host image URL}"
+  : "${SPOTCI_CONTAINER_HOST_IMAGE_ID:?set pinned container host image numeric ID}"
+  [[ "$SPOTCI_CONTAINER_HOST_IMAGE" =~ ^https://www\.googleapis\.com/compute/v1/projects/([a-z0-9-]+)/global/images/([a-z0-9-]+)$ ]] || { echo 'Invalid container host image URL' >&2; exit 1; }
+  host_image_project=${BASH_REMATCH[1]}
+  host_image_name=${BASH_REMATCH[2]}
+  [[ $("$GCLOUD" compute images describe "$host_image_name" --project="$host_image_project" --format='value(id)') == "$SPOTCI_CONTAINER_HOST_IMAGE_ID" ]] || { echo 'Container host image identity mismatch' >&2; exit 1; }
+fi
+runtime_args=(-var="container_host_image=${SPOTCI_CONTAINER_HOST_IMAGE:-}" -var="container_config=${SPOTCI_CONTAINER_CONFIG:-}" -var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
 if [[ ${IAP_INITIAL_SETUP:-0} == 1 ]]; then
   # The service stays IAM-private and its application denies requests without IAP.
   apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var='enable_iap=false' -var="enable_remote_mcp=$remote_mcp"

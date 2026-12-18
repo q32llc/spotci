@@ -45,7 +45,7 @@ var catalog = []tool{
 	{"fleet_summary", "Current work, oldest waiting job, pool limits and recent outcomes.", "/v1/fleet", "", nil},
 	{"list_jobs", "List jobs with stable cursor pagination.", "/v1/jobs", "", []string{"repository", "run_id", "attempt", "status", "pool", "limit", "cursor"}},
 	{"explain_job", "Explain the observed state and constraints of a GitHub job. Omit job_id to diagnose the oldest waiting job.", "/v1/jobs/", "job_id", nil},
-	{"get_timeline", "Retrieve the lifecycle observations for a GitHub job.", "/v1/jobs/", "job_id", nil},
+	{"get_timeline", "Retrieve lifecycle observations, executor choice and available resource/cost evidence for a GitHub job.", "/v1/jobs/", "job_id", nil},
 	{"list_runners", "List observed workers.", "/v1/runners", "", []string{"limit", "cursor"}},
 	{"get_runner", "Retrieve an observed worker.", "/v1/runners/", "runner_id", nil},
 	{"list_pools", "List capacity pools.", "/v1/pools", "", nil},

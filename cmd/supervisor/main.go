@@ -268,9 +268,14 @@ func launchRunner(ctx context.Context, jit string) error {
 	if err != nil {
 		return err
 	}
+	dockerEnv, stopDocker, err := rootlessDocker(ctx, account, uint32(uid), uint32(gid))
+	if err != nil {
+		return err
+	}
+	defer stopDocker()
 	cmd := exec.CommandContext(ctx, "/opt/actions-runner/run.sh", "--jitconfig", jit)
 	cmd.Dir = "/opt/actions-runner"
-	cmd.Env = []string{"HOME=" + account.HomeDir, "USER=spotci-runner", "LOGNAME=spotci-runner", "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}
+	cmd.Env = append([]string{"HOME=" + account.HomeDir, "USER=spotci-runner", "LOGNAME=spotci-runner", "PATH=/usr/local/bin:/usr/bin:/bin", "LANG=C.UTF-8"}, dockerEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: []uint32{}}, Setpgid: true}
 	// Cancel the process group to stop any remaining listener children before exit.
 	cmd.Cancel = func() error {
@@ -307,6 +312,12 @@ func main() {
 		if !pause(ctx, retryDelay) {
 			return
 		}
+	}
+	if os.Getenv("SPOTCI_SHARED_CONTAINER_HOST") == "1" {
+		if err := s.runSharedHost(ctx); err != nil {
+			log.Printf("container host stopped: %v", err)
+		}
+		return
 	}
 	if err := s.run(ctx); err != nil {
 		log.Printf("worker retired: %v", err)

@@ -11,6 +11,7 @@ import (
 
 	"cloud.google.com/go/datastore"
 	"github.com/q32llc/spotci/internal/contract"
+	"github.com/q32llc/spotci/internal/executor"
 )
 
 var ErrNotFound = errors.New("job not found")
@@ -30,13 +31,16 @@ type worker struct {
 }
 
 type state struct {
-	Active      map[int64]bool
-	ObservedAt  time.Time
-	Worker      *worker
-	Candidate   int64
-	RequestedAt time.Time
-	Lease       string
-	LeaseUntil  time.Time
+	ContainerLedger        executor.Ledger
+	ContainerRegistrations map[string]containerRegistration
+	ContainerAbsent        map[string]time.Time
+	Active                 map[int64]bool
+	ObservedAt             time.Time
+	Worker                 *worker
+	Candidate              int64
+	RequestedAt            time.Time
+	Lease                  string
+	LeaseUntil             time.Time
 }
 
 type jobs interface {

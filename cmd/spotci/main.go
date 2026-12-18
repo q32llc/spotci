@@ -185,6 +185,12 @@ func run(args []string, out io.Writer, in io.Reader) error {
 		fmt.Fprintf(out, " (%s)", value.Conclusion)
 	}
 	fmt.Fprintf(out, "\n%s\n", api.Link(id))
+	if value.Execution != nil {
+		fmt.Fprintf(out, "Executor: %s — %s\n", value.Execution.Mode, value.Execution.Reason)
+		if value.Execution.DurationMillis > 0 {
+			fmt.Fprintf(out, "Duration: %d ms · Peak memory: %d MiB · Estimated cost: %d micro-USD\n", value.Execution.DurationMillis, value.Execution.PeakMemoryMiB, value.Execution.EstimatedCostMicros)
+		}
+	}
 	for _, e := range value.Events {
 		fmt.Fprintf(out, "%s  %s  %s\n", e.At.UTC().Format(time.RFC3339), e.Kind, e.Detail)
 	}

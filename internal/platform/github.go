@@ -104,6 +104,9 @@ func (a *GitHubApp) runners() string {
 	return "https://api.github.com/orgs/" + url.PathEscape(a.cfg.Org) + "/actions/runners"
 }
 func (a *GitHubApp) Register(ctx context.Context, name string) (Registration, error) {
+	return a.registerLabels(ctx, name, a.cfg.RunnerGroupID, []string{"self-hosted", "Linux", "X64", "spotci"})
+}
+func (a *GitHubApp) registerLabels(ctx context.Context, name string, groupID int64, labels []string) (Registration, error) {
 	token, err := a.access(ctx)
 	if err != nil {
 		return Registration{}, err
@@ -115,7 +118,7 @@ func (a *GitHubApp) Register(ctx context.Context, name string) (Registration, er
 		} `json:"runner"`
 		JIT string `json:"encoded_jit_config"`
 	}
-	err = request(ctx, a.http, http.MethodPost, a.runners()+"/generate-jitconfig", token, map[string]any{"name": name, "runner_group_id": a.cfg.RunnerGroupID, "labels": []string{"self-hosted", "Linux", "X64", "spotci"}, "work_folder": "_work"}, &out)
+	err = request(ctx, a.http, http.MethodPost, a.runners()+"/generate-jitconfig", token, map[string]any{"name": name, "runner_group_id": groupID, "labels": labels, "work_folder": "_work"}, &out)
 	if err != nil {
 		return Registration{}, err
 	}

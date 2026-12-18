@@ -23,12 +23,15 @@ func nonzeroTime(t time.Time) *time.Time {
 }
 
 func summarize(job contract.Job, pool string, now time.Time) contract.JobSummary {
+	if job.Execution == nil {
+		job.Execution = initialExecution(job.Labels)
+	}
 	out := contract.JobSummary{
 		ID: job.ID, InstallationID: job.InstallationID, Repository: job.Repository, RunID: job.RunID,
 		Attempt: job.Attempt, SHA: job.SHA, Ref: job.Ref, Name: job.Name, Status: job.Status,
 		Conclusion: job.Conclusion, GitHubURL: job.GitHubURL, RunnerID: job.RunnerID,
 		RunnerName: job.RunnerName, InstanceID: job.InstanceID, Generation: job.Generation,
-		Pool: pool, ObservedAt: job.ObservedAt, ConsoleURL: fmt.Sprintf("/jobs/%d", job.ID),
+		Pool: pool, ObservedAt: job.ObservedAt, Execution: job.Execution, ConsoleURL: fmt.Sprintf("/jobs/%d", job.ID),
 	}
 	for _, e := range job.Events {
 		switch e.Kind {
@@ -119,6 +122,18 @@ func (s *Server) explain(job contract.Job, v poolView, now time.Time) contract.E
 			out.Message += " Result: " + job.Conclusion + "."
 		}
 		out.NextStep = "Review the job result and timeline."
+		return out
+	}
+	if job.Execution != nil && job.Execution.Mode == "container" {
+		out.Reason = "container_capacity"
+		out.Message = "The reviewed workload is waiting for an isolated container slot on its opted-in host pool."
+		out.NextStep = "Review available shared host capacity and the executor decision."
+		return out
+	}
+	if job.Execution != nil && job.Execution.Mode == "pending" {
+		out.Reason = "executor_verification"
+		out.Message = "SpotCI is verifying the requested executor route and trusted workflow."
+		out.NextStep = "Wait for executor verification."
 		return out
 	}
 	w := v.Worker
