@@ -195,16 +195,16 @@ func TestC6GCPRecognizesCapacityErrorOnlyForUnprovisionedInstance(t *testing.T) 
 		var body string
 		switch req.URL.String() {
 		case gcp.group():
-			body = `{"targetSize":3}`
+			body = `{"targetSize":4}`
 		case gcp.group() + "/listManagedInstances":
-			body = `{"managedInstances":[{"name":"delayed","currentAction":"CREATING"},{"name":"exhausted","currentAction":"CREATING","lastAttempt":{"errors":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}]}}},{"name":"running","id":"123","currentAction":"NONE","lastAttempt":{"errors":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}]}}}]}`
+			body = `{"managedInstances":[{"name":"delayed","currentAction":"CREATING"},{"name":"exhausted","currentAction":"CREATING","lastAttempt":{"errors":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}]}}},{"name":"running","id":"123","currentAction":"NONE","lastAttempt":{"errors":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}]}}},{"name":"quota","currentAction":"CREATING","lastAttempt":{"errors":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}}]}`
 		default:
 			t.Fatalf("unexpected provider request %s", req.URL)
 		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
 	})}
 	ob, err := gcp.Observe(context.Background())
-	if err != nil || len(ob.Instances) != 3 || ob.Instances[0].CapacityExhausted || !ob.Instances[1].CapacityExhausted || ob.Instances[2].CapacityExhausted {
+	if err != nil || len(ob.Instances) != 4 || ob.Instances[0].CapacityExhausted || !ob.Instances[1].CapacityExhausted || ob.Instances[2].CapacityExhausted || ob.Instances[3].CapacityExhausted {
 		t.Fatalf("capacity classification %+v %v", ob, err)
 	}
 	raw, _ := json.Marshal(ob)

@@ -257,10 +257,15 @@ func (s *Server) regionalWorkerSummaries(v poolView, now time.Time) []contract.R
 			if physical.Location != pool.Location {
 				continue
 			}
-			if health, ok := v.RegionHealth[physical.ID]; ok && !health.Available {
-				summary.Available = false
-				summary.Reason = physical.Size + ": " + health.Reason
-				break
+			if health, ok := v.RegionHealth[physical.ID]; ok {
+				if !health.Available {
+					summary.Available = false
+					summary.Reason = physical.Size + ": " + health.Reason
+					break
+				}
+				if health.Reason == "Retrying preferred capacity after backoff" && summary.Reason == "" {
+					summary.Reason = physical.Size + ": " + health.Reason
+				}
 			}
 		}
 		result = append(result, summary)
