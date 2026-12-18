@@ -11,6 +11,16 @@ terraform {
 
 variable "project" { type = string }
 variable "region" { type = string }
+variable "reconcile_queue_name" {
+  description = "Installation-owned Cloud Tasks reconciliation queue name."
+  type        = string
+  default     = "spotci-reconcile"
+  validation {
+    condition     = can(regex("^spotci-reconcile(-[a-z0-9][a-z0-9-]{0,40})?$", var.reconcile_queue_name))
+    error_message = "Queue name must be spotci-reconcile or have a lowercase alphanumeric suffix."
+  }
+}
+
 variable "zone" { type = string }
 variable "service_image" { type = string }
 variable "runner_image" { type = string }
@@ -126,7 +136,7 @@ locals {
     GITHUB_INSTALLATION_ID         = var.github_installation_id
     GITHUB_RUNNER_GROUP_ID         = var.github_runner_group_id
     CONTROLLER_URL                 = local.controller_url
-    TASK_QUEUE                     = "spotci-reconcile"
+    TASK_QUEUE                     = var.reconcile_queue_name
     TASK_SERVICE_ACCOUNT           = local.accounts.tasks
     WORKER_SERVICE_ACCOUNT         = local.accounts.worker
     API_SERVICE_ACCOUNT            = local.accounts.console
@@ -560,6 +570,7 @@ output "installation_settings" {
   value = {
     project                     = var.project
     region                      = var.region
+    reconcile_queue_name        = var.reconcile_queue_name
     zone                        = var.zone
     secondary_region            = var.secondary_region
     secondary_zone              = var.secondary_zone

@@ -11,6 +11,44 @@ inherit_runtime_setting() {
   fi
 }
 
+# The foundation owns the actual queue. Recover legacy state without logging it.
+foundation_queue_name() {
+  local state
+  state=$("$TF" -chdir=terraform/foundation show -json) || return 1
+  jq -er 'if type=="object" then [ .values.root_module.resources[]? | select(.type=="google_cloud_tasks_queue" and .name=="reconcile") | .values.name ][0] // "" else error("invalid foundation state") end' <<< "$state"
+}
+
+select_reconcile_queue() {
+  local existing_queue prior requested
+  existing_queue=$(foundation_queue_name) || return 1
+  requested=${SPOTCI_RECONCILE_QUEUE_NAME:-}
+  if [[ -n "$existing_queue" ]]; then
+    if [[ -n "$requested" && "$requested" != "$existing_queue" ]]; then
+      echo 'The active foundation queue differs from the requested name; archive the idle installation before rotating it.' >&2
+      return 1
+    fi
+    requested=$existing_queue
+  elif [[ ${REUSE_FOUNDATION:-0} == 1 ]]; then
+    echo 'The existing foundation has no reconciliation queue; restore it first.' >&2
+    return 1
+  elif [[ -z "$requested" ]]; then
+    # Cloud Tasks reserves a deleted queue name. An archived installation
+    # receives a fresh queue identity; first-time installs keep the default.
+    if prior=$("$GCLOUD" storage cat "gs://$PROJECT-spotci-tfstate/releases/healthy.json" --project="$PROJECT" 2>/dev/null); then
+      jq -e --arg project "$PROJECT" --arg region "$REGION" '.installation_settings | type=="object" and .project==$project and .region==$region' <<< "$prior" >/dev/null || {
+        echo 'Saved installation settings do not match the explicit project and region.' >&2
+        return 1
+      }
+      requested="spotci-reconcile-$(date -u +%Y%m%d%H%M%S)-$RANDOM"
+    else
+      requested=spotci-reconcile
+    fi
+  fi
+  [[ "$requested" =~ ^spotci-reconcile(-[a-z0-9][a-z0-9-]{0,40})?$ ]] || { echo 'Invalid reconciliation queue name.' >&2; return 1; }
+  SPOTCI_RECONCILE_QUEUE_NAME=$requested
+  export SPOTCI_RECONCILE_QUEUE_NAME
+}
+
 load_runtime_settings() {
   local outputs legacy healthy_manifest
   outputs=$("$TF" -chdir=terraform/runtime output -json)
@@ -35,6 +73,7 @@ load_runtime_settings() {
         ([resources[] | select(.type=="google_iap_web_cloud_run_service_iam_member" and .name=="additional_console_users") | .values.member] + user_list(vars($mcp).MCP_ALLOWED_EMAIL) | unique) as $additional |
         {
           project:$env.PROJECT_ID, region:$env.REGION,
+          reconcile_queue_name:($env.TASK_QUEUE // "spotci-reconcile"),
           zone:res("google_compute_region_instance_group_manager";"worker").distribution_policy_zones[0],
           secondary_region:($env.SPOTCI_SECONDARY_REGION // ""),
           secondary_zone:(res("google_compute_region_instance_group_manager";"secondary_worker").distribution_policy_zones[0] // ""),
@@ -71,6 +110,7 @@ load_runtime_settings() {
 }
 
 inherit_runtime_settings() {
+  inherit_runtime_setting SPOTCI_RECONCILE_QUEUE_NAME reconcile_queue_name
   inherit_runtime_setting ZONE zone
   inherit_runtime_setting SECONDARY_REGION secondary_region
   inherit_runtime_setting SECONDARY_ZONE secondary_zone
@@ -101,6 +141,7 @@ append_runtime_options() {
   local size_rates=${SPOTCI_SIZE_RATES:-'{}'}
   local container_config=${SPOTCI_CONTAINER_CONFIG:-'{}'}
   runtime_args+=(
+    -var="reconcile_queue_name=${SPOTCI_RECONCILE_QUEUE_NAME:-spotci-reconcile}"
     -var="operator_member=${OPERATOR_MEMBER:-}"
     -var="additional_operator_members=${ADDITIONAL_OPERATOR_MEMBERS:-[]}"
     -var="additional_viewer_members=${ADDITIONAL_VIEWER_MEMBERS:-[]}"

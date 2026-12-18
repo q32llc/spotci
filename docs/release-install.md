@@ -95,3 +95,7 @@ Existing workflows can keep `runs-on: [self-hosted, spotci]`. To restrict a job 
 Use a release whose signed manifest includes both `container_host_image` and its immutable `container_host_image_id`. The release publisher can supply these when packaging with `--container-host-image` and `--container-host-image-id` or by staging a build manifest containing the verified pair. The image must be distinct from the disposable VM runner image. Installation checks the pinned numeric identity.
 
 Set `SPOTCI_CONTAINER_CONFIG` to the reviewed configuration described in [job executors](docs/executors.md), including the selected private repository, restricted runner group, exact approved reusable workflow and caller revision. Optional shared executor settings are retained across upgrade, rollback and uninstall; managed host groups and disks participate in the idle teardown check. By default, shared container execution is disabled.
+
+### Reinstall after archive retention
+
+Cloud Tasks reserves a deleted queue name for a period after deletion. Reinstalling an archived installation automatically selects a fresh reconciliation queue name and records it in foundation state and the healthy installation settings. A first install uses `spotci-reconcile`. To identify a new queue explicitly, set `SPOTCI_RECONCILE_QUEUE_NAME` to an unused name beginning with `spotci-reconcile-`. The installer refuses to replace an existing active foundation queue. The controller and webhook always use the exact active foundation queue, including on rollback.

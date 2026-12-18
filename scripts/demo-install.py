@@ -115,7 +115,7 @@ def release_args(command, bundle, destination):
 PRESERVED_OPTIONS = ('ZONE', 'SECONDARY_REGION', 'SECONDARY_ZONE', 'PRIMARY_REGION_LIMIT', 'SECONDARY_REGION_LIMIT', 'GITHUB_ORG', 'GITHUB_REPOSITORY', 'GITHUB_APP_ID',
                      'GITHUB_INSTALLATION_ID', 'GITHUB_RUNNER_GROUP_ID', 'VIEWER_MEMBER',
                      'OPERATOR_MEMBER', 'ADDITIONAL_OPERATOR_MEMBERS', 'ADDITIONAL_VIEWER_MEMBERS',
-                     'MAX_CAPACITY', 'MACHINE_TYPE', 'SPOTCI_PREWARM_BUDGET_MICROS',
+                     'SPOTCI_RECONCILE_QUEUE_NAME', 'MAX_CAPACITY', 'MACHINE_TYPE', 'SPOTCI_PREWARM_BUDGET_MICROS',
                      'SPOTCI_PREWARM_MINUTES', 'SPOTCI_SIZE_RATES', 'ENABLE_REMOTE_MCP',
                      'SPOTCI_CONTAINER_CONFIG', 'SPOTCI_CONTAINER_HOST_IMAGE', 'SPOTCI_CONTAINER_HOST_IMAGE_ID')
 
@@ -183,7 +183,7 @@ def worker_groups():
 
 
 def worker_disks():
-    return json.loads(cloud('compute', 'disks', 'list', '--filter=name~^spotci-(worker|container-host)-', '--format=json').stdout)
+    return json.loads(cloud('compute', 'disks', 'list', '--filter=name~"^spotci-(worker|container-host)-"', '--format=json').stdout)
 
 
 def clean_workers(require_groups=False):
@@ -322,7 +322,7 @@ def main(workspace):
     networks = json.loads(cloud('compute', 'networks', 'list', '--format=json').stdout)
     assert not any(network['name'] == 'spotci' for network in networks)
     queues = json.loads(cloud('tasks', 'queues', 'list', '--location='+REGION, '--format=json').stdout)
-    assert not any(queue['name'].rsplit('/', 1)[-1] == 'spotci-reconcile' for queue in queues)
+    assert not any(queue['name'].rsplit('/', 1)[-1] == initial_settings.get('reconcile_queue_name', 'spotci-reconcile') for queue in queues)
     record(upgrade_during_work=True, rollback=True, uninstall=True, retention=retained,
            signed_revision=original['revision'], upgraded_revision=upgraded['revision'],
            settings_preserved=(initial_settings is not None and upgraded_settings == initial_settings and rolled_back_settings == initial_settings),

@@ -11,6 +11,16 @@ terraform {
 
 variable "project" { type = string }
 variable "region" { type = string }
+variable "reconcile_queue_name" {
+  description = "Installation-owned Cloud Tasks reconciliation queue name."
+  type        = string
+  default     = "spotci-reconcile"
+  validation {
+    condition     = can(regex("^spotci-reconcile(-[a-z0-9][a-z0-9-]{0,40})?$", var.reconcile_queue_name))
+    error_message = "Queue name must be spotci-reconcile or have a lowercase alphanumeric suffix."
+  }
+}
+
 
 provider "google" {
   project = var.project
@@ -170,7 +180,7 @@ resource "google_secret_manager_secret_iam_member" "app" {
   member    = "serviceAccount:${google_service_account.runtime[each.value].email}"
 }
 resource "google_cloud_tasks_queue" "reconcile" {
-  name     = "spotci-reconcile"
+  name     = var.reconcile_queue_name
   location = var.region
   rate_limits {
     max_concurrent_dispatches = 1
@@ -206,3 +216,5 @@ resource "google_storage_bucket_iam_member" "image_builder_completion" {
   role   = "roles/storage.objectCreator"
   member = "serviceAccount:${google_service_account.runtime["image-builder"].email}"
 }
+
+output "reconcile_queue_name" { value = google_cloud_tasks_queue.reconcile.name }

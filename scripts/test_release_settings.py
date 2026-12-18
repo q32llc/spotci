@@ -163,6 +163,39 @@ printf '%s\n' "${runtime_args[@]}"
         self.assertIn("describe fixture-container-executor", self.log.read_text())
         self.assertNotIn("plan -destroy", self.log.read_text())
 
+    def test_reconcile_queue_rotation_and_legacy_preservation(self):
+        cloud = self.executable("queue-cloud", """#!/usr/bin/env bash
+if [[ "$1 $2" == "storage cat" && -f "$MOCK_HEALTHY" ]]; then cat "$MOCK_HEALTHY"; else exit 1; fi
+""")
+        healthy = self.base / "healthy.json"
+        env = dict(self.env, GCLOUD=str(cloud), MOCK_HEALTHY=str(healthy))
+        env.pop("SPOTCI_RECONCILE_QUEUE_NAME", None)
+        cmd = ["bash", "-ec", """set -u
+source scripts/runtime-settings.sh
+select_reconcile_queue
+printf '%s\n' "$SPOTCI_RECONCILE_QUEUE_NAME"
+"""]
+        def select(**overrides):
+            return subprocess.run(cmd, cwd=ROOT, env=dict(env, **overrides), capture_output=True, text=True)
+        fresh = select()
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        self.assertEqual(fresh.stdout.strip(), "spotci-reconcile")
+        healthy.write_text(json.dumps({"installation_settings": self.settings}))
+        rotated = select()
+        self.assertEqual(rotated.returncode, 0, rotated.stderr)
+        self.assertRegex(rotated.stdout.strip(), r"^spotci-reconcile-[0-9]+-[0-9]+$")
+        self.state.write_text(json.dumps({"values":{"root_module":{"resources":[{"type":"google_cloud_tasks_queue","name":"reconcile","values":{"name":"spotci-reconcile-active"}}]}}}))
+        existing = select()
+        self.assertEqual(existing.returncode, 0, existing.stderr)
+        self.assertEqual(existing.stdout.strip(), "spotci-reconcile-active")
+        rejected = select(SPOTCI_RECONCILE_QUEUE_NAME="spotci-reconcile-other")
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("archive the idle installation", rejected.stderr)
+        self.state.write_text("{}")
+        explicit = select(SPOTCI_RECONCILE_QUEUE_NAME="spotci-reconcile-new")
+        self.assertEqual(explicit.returncode, 0, explicit.stderr)
+        self.assertEqual(explicit.stdout.strip(), "spotci-reconcile-new")
+
     def test_mismatched_saved_project_rejected(self):
         self.settings["project"] = "different-project"
         self.output.write_text(json.dumps({"installation_settings": {"value": self.settings}}))
