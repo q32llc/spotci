@@ -23,6 +23,7 @@ func nonzeroTime(t time.Time) *time.Time {
 }
 
 func summarize(job contract.Job, pool string, now time.Time) contract.JobSummary {
+	job = representRecovery(job)
 	if job.Execution == nil {
 		job.Execution = initialExecution(job.Labels)
 	}
@@ -103,6 +104,7 @@ func describeRunner(w *worker, pool string) contract.Runner {
 }
 
 func (s *Server) explain(job contract.Job, v poolView, now time.Time) contract.Explanation {
+	job = representRecovery(job)
 	out := contract.Explanation{ObservedAt: now, Job: summarize(job, s.cfg.Pool, now), Pool: s.describePool(v, now),
 		Evidence: append([]contract.Event{}, job.Events...), Missing: []string{}}
 	if out.Job.QueuedAt == nil {

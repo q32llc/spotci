@@ -308,9 +308,19 @@ func run(args []string, out io.Writer, in io.Reader) error {
 		fmt.Fprintln(out, "Intentional run cancellation requested.")
 	}
 	if recovery := value.Recovery; recovery != nil {
-		fmt.Fprintf(out, "Recovery: %s — %s\n", recovery.Status, recovery.Message)
+		message := recovery.Message
+		if recovery.Status == "observed" && recovery.Attribution == nil {
+			message = "Historical GitHub retry metadata recorded; execution attribution unavailable."
+		}
+		fmt.Fprintf(out, "Recovery: %s — %s\n", recovery.Status, message)
 		if recovery.RetryAttempt > 0 {
-			fmt.Fprintf(out, "Retry attempt %d; GitHub reported jobs %v\n", recovery.RetryAttempt, recovery.RerunJobIDs)
+			fmt.Fprintf(out, "Retry attempt %d\n", recovery.RetryAttempt)
+			if a := recovery.Attribution; a != nil {
+				fmt.Fprintf(out, "Execution attribution: %s\nExecuted again: %v\nCarried-forward results: %v\nExecution unconfirmed: %v\n",
+					a.Status, a.ExecutedJobIDs, a.CarriedForwardJobIDs, a.UnresolvedJobIDs)
+			} else if len(recovery.RerunJobIDs) > 0 {
+				fmt.Fprintf(out, "GitHub attempt metadata (execution unconfirmed): %v\n", recovery.RerunJobIDs)
+			}
 		}
 	}
 	for _, e := range value.Events {

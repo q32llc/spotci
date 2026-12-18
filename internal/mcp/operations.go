@@ -93,6 +93,7 @@ func operationSchema() map[string]any {
 		fields[name] = schema("integer")
 	}
 	fields["affected_jobs"] = arrayOf("integer")
+	fields["recovery_attribution"] = recoveryAttributionSchema()
 	fields["size"] = schema("string")
 	fields["sizing_decision"] = sizingDecisionSchema()
 	return fields

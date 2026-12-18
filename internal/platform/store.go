@@ -64,6 +64,7 @@ type recoveryCandidate struct {
 	DetectedAt   time.Time
 	RetryAttempt int
 	RerunJobIDs  []int64
+	Attribution  *contract.RecoveryAttribution
 	Status       string
 }
 

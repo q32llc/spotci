@@ -31,11 +31,12 @@ func (p *multiProvider) Delete(_ context.Context, m Instance) error {
 
 type actionGitHub struct {
 	*fakeGitHub
-	runs       map[int64]runObservation
-	siblings   map[int64][]contract.Job
-	cancelled  []int64
-	reruns     []int64
-	rerunError error
+	runs        map[int64]runObservation
+	siblings    map[int64][]contract.Job
+	attemptJobs map[int64]map[int][]contract.Job
+	cancelled   []int64
+	reruns      []int64
+	rerunError  error
 }
 
 func (g *actionGitHub) Run(_ context.Context, id int64) (runObservation, error) {
@@ -45,7 +46,14 @@ func (g *actionGitHub) Run(_ context.Context, id int64) (runObservation, error) 
 	}
 	return r, nil
 }
-func (g *actionGitHub) RunJobs(_ context.Context, id int64, _ int) ([]contract.Job, error) {
+func (g *actionGitHub) RunJobs(_ context.Context, id int64, attempt int) ([]contract.Job, error) {
+	if byAttempt, ok := g.attemptJobs[id]; ok {
+		jobs, ok := byAttempt[attempt]
+		if !ok {
+			return nil, ErrNotFound
+		}
+		return jobs, nil
+	}
 	return g.siblings[id], nil
 }
 func (g *actionGitHub) CancelRun(_ context.Context, id int64) error {
@@ -317,12 +325,15 @@ func TestC3ConfirmedWorkerLossRerunsOnlyJobAndObservedDependents(t *testing.T) {
 		t.Fatalf("rerun job calls: %v", g.reruns)
 	}
 	g.runs[10] = runObservation{ID: 10, Attempt: 2, Status: "completed", Conclusion: "success"}
-	g.siblings[10] = []contract.Job{{ID: 101, RunID: 10, Attempt: 2, Status: "completed"}, {ID: 102, RunID: 10, Attempt: 2, Status: "completed"}}
+	prior, retry := retryFixtureJobs()
+	g.attemptJobs = map[int64]map[int][]contract.Job{10: {1: prior, 2: retry}}
 	reconcileOK(t, s)
 	reconcileOK(t, s)
 	var job contract.Job
 	getRead(t, s, "/v1/jobs/1", s.cfg.APISA, 200, &job)
-	if job.Outcome != "infrastructure_loss" || job.Recovery == nil || job.Recovery.Status != "observed" || job.Recovery.RetryAttempt != 2 || !reflect.DeepEqual(job.Recovery.RerunJobIDs, []int64{101, 102}) {
+	if job.Outcome != "infrastructure_loss" || job.Recovery == nil || job.Recovery.Status != "observed" || job.Recovery.RetryAttempt != 2 || !reflect.DeepEqual(job.Recovery.RerunJobIDs, []int64{101, 102, 103, 104, 105}) ||
+		job.Recovery.Attribution == nil || !reflect.DeepEqual(job.Recovery.Attribution.ExecutedJobIDs, []int64{101, 102}) ||
+		!reflect.DeepEqual(job.Recovery.Attribution.CarriedForwardJobIDs, []int64{103, 104, 105}) {
 		t.Fatalf("missing exact recovery evidence: %+v", job)
 	}
 	if len(g.reruns) != 1 {
@@ -330,7 +341,7 @@ func TestC3ConfirmedWorkerLossRerunsOnlyJobAndObservedDependents(t *testing.T) {
 	}
 	var recoveryOp contract.Operation
 	getRead(t, s, "/v1/operations/recovery-1", s.cfg.APISA, 200, &recoveryOp)
-	if recoveryOp.Status != "succeeded" || recoveryOp.Actor != "system" || recoveryOp.Project != s.cfg.Project || !reflect.DeepEqual(recoveryOp.AffectedJobs, []int64{1, 101, 102}) {
+	if recoveryOp.Status != "succeeded" || recoveryOp.Actor != "system" || recoveryOp.Project != s.cfg.Project || !reflect.DeepEqual(recoveryOp.AffectedJobs, []int64{1, 101, 102}) || recoveryOp.RecoveryAttribution == nil || recoveryOp.RecoveryAttribution.Status != "complete" {
 		t.Fatal(recoveryOp)
 	}
 	// The same workflow cannot obtain a second automatic retry after attempt 2.

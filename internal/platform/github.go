@@ -258,6 +258,8 @@ func (a *GitHubApp) RunJobs(ctx context.Context, id int64, attempt int) ([]contr
 		return nil, err
 	}
 	var jobs []contract.Job
+	total := -1
+	seen := map[int64]bool{}
 	for page := 1; page <= 10; page++ {
 		var out struct {
 			Jobs  []githubJob `json:"jobs"`
@@ -267,14 +269,24 @@ func (a *GitHubApp) RunJobs(ctx context.Context, id int64, attempt int) ([]contr
 		if err != nil {
 			return nil, err
 		}
+		if total == -1 {
+			total = out.Total
+		}
+		if total != out.Total || total < 0 || len(out.Jobs) > 100 || len(jobs)+len(out.Jobs) > total {
+			return nil, errors.New("GitHub returned an inconsistent attempt job listing")
+		}
 		for _, j := range out.Jobs {
-			if j.RunID != id {
-				return nil, errors.New("GitHub returned a job from another run")
+			if j.RunID != id || j.Attempt != attempt || j.ID <= 0 || seen[j.ID] {
+				return nil, errors.New("GitHub returned an invalid or duplicate attempt job")
 			}
+			seen[j.ID] = true
 			jobs = append(jobs, j.contract(a.cfg.InstallationID, a.cfg.Repository))
 		}
-		if len(jobs) >= out.Total || len(out.Jobs) < 100 {
+		if len(jobs) == total {
 			return jobs, nil
+		}
+		if len(out.Jobs) < 100 {
+			return nil, errors.New("GitHub returned an incomplete attempt job listing")
 		}
 	}
 	return nil, errors.New("run exceeds bounded sibling enumeration")

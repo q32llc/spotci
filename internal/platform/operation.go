@@ -533,7 +533,7 @@ func (s *Server) operationHTTP(w http.ResponseWriter, r *http.Request) {
 		opError(w, err)
 		return
 	}
-	writeJSON(w, rec.Operation)
+	writeJSON(w, representRecoveryOperation(rec.Operation))
 }
 func (s *Server) auditHTTP(w http.ResponseWriter, r *http.Request) {
 	limit := 25
@@ -582,6 +582,9 @@ func (s *Server) auditHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		opError(w, err)
 		return
+	}
+	for i := range events {
+		events[i] = representRecoveryAudit(events[i])
 	}
 	out := contract.AuditPage{ObservedAt: s.now().UTC(), Events: append([]contract.OperationAudit{}, events...)}
 	if len(events) > limit {

@@ -43,19 +43,20 @@ type OperationCommit struct {
 
 type Operation struct {
 	OperationPreview
-	ID             string          `json:"id"`
-	Actor          string          `json:"actor"`
-	Project        string          `json:"project"`
-	InstallationID int64           `json:"installation_id"`
-	Status         string          `json:"status"`
-	CreatedAt      time.Time       `json:"created_at"`
-	ExpiresAt      time.Time       `json:"expires_at"`
-	UpdatedAt      time.Time       `json:"updated_at"`
-	ScaleExpiresAt *time.Time      `json:"scale_expires_at,omitempty"`
-	AffectedJobs   []int64         `json:"affected_jobs"`
-	Message        string          `json:"message"`
-	Version        int64           `json:"version"`
-	SizingDecision *SizingDecision `json:"sizing_decision,omitempty"`
+	ID                  string               `json:"id"`
+	Actor               string               `json:"actor"`
+	Project             string               `json:"project"`
+	InstallationID      int64                `json:"installation_id"`
+	Status              string               `json:"status"`
+	CreatedAt           time.Time            `json:"created_at"`
+	ExpiresAt           time.Time            `json:"expires_at"`
+	UpdatedAt           time.Time            `json:"updated_at"`
+	ScaleExpiresAt      *time.Time           `json:"scale_expires_at,omitempty"`
+	AffectedJobs        []int64              `json:"affected_jobs"`
+	Message             string               `json:"message"`
+	Version             int64                `json:"version"`
+	RecoveryAttribution *RecoveryAttribution `json:"recovery_attribution,omitempty"`
+	SizingDecision      *SizingDecision      `json:"sizing_decision,omitempty"`
 }
 
 type OperationAudit struct {

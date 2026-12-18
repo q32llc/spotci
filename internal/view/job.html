@@ -29,9 +29,14 @@
 {{if .Explanation.job.outcome}}<p>Outcome · <strong>{{label .Explanation.job.outcome}}</strong></p>{{end}}
 {{if .Explanation.job.cancel_requested}}<p class="notice">Intentional cancellation requested.</p>{{end}}
 {{if .Explanation.job.recovery}}
-<div class="recovery-details"><h3>Recovery</h3><p><strong>{{label .Explanation.job.recovery.status}}</strong> · {{.Explanation.job.recovery.message}}</p>
+<div class="recovery-details"><h3>Recovery</h3><p><strong>{{label .Explanation.job.recovery.status}}</strong> · {{if and (eq .Explanation.job.recovery.status "observed") (not .Explanation.job.recovery.attribution)}}Historical GitHub retry metadata recorded; execution attribution unavailable.{{else}}{{.Explanation.job.recovery.message}}{{end}}</p>
 {{if .Explanation.job.recovery.retry_attempt}}<p>Retry attempt {{.Explanation.job.recovery.retry_attempt}} <a href="/history?run_id={{.Job.RunID}}&amp;attempt={{.Explanation.job.recovery.retry_attempt}}">View observed jobs</a></p>{{end}}
-{{if .Explanation.job.recovery.rerun_job_ids}}<p>GitHub reported these rerun job IDs:</p><ul>{{range .Explanation.job.recovery.rerun_job_ids}}<li>{{.}}</li>{{end}}</ul>{{end}}
+{{with .Explanation.job.recovery.attribution}}
+<p>Execution attribution: {{label .status}}</p>
+{{if .executed_job_ids}}<p>Jobs executed again:</p><ul>{{range .executed_job_ids}}<li>{{.}}</li>{{end}}</ul>{{end}}
+{{if .carried_forward_job_ids}}<p>Previous results carried forward:</p><ul>{{range .carried_forward_job_ids}}<li>{{.}}</li>{{end}}</ul>{{end}}
+{{if .unresolved_job_ids}}<p>Execution unconfirmed:</p><ul>{{range .unresolved_job_ids}}<li>{{.}}</li>{{end}}</ul>{{end}}
+{{else}}{{if .Explanation.job.recovery.rerun_job_ids}}<p>GitHub attempt metadata (execution unconfirmed):</p><ul>{{range .Explanation.job.recovery.rerun_job_ids}}<li>{{.}}</li>{{end}}</ul>{{end}}{{end}}
 <p class="muted">Observed {{.Explanation.job.recovery.observed_at}}</p></div>{{end}}
 <p><a href="/pools/{{.Explanation.pool.id}}">Pool {{.Explanation.pool.id}}</a> · Limit {{.Explanation.pool.limit}} · Observed {{.Explanation.observed_at}}{{if stale .Explanation.observed_at}} · ⚠ Stale{{end}}</p>
 {{if and (eq .Role "operator") (not (stale .Explanation.observed_at))}}

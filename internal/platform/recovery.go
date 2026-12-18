@@ -3,7 +3,6 @@ package platform
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"sort"
 	"strconv"
@@ -170,7 +169,7 @@ func recoveryEvent(st *state, j jobs, rec recoveryCandidate, kind, detail string
 		return err
 	}
 	job.Events = addEvent(job.Events, kind, now, "controller", detail)
-	job.Recovery = &contract.Recovery{Status: strings.TrimPrefix(kind, "recovery_"), RetryAttempt: rec.RetryAttempt, RerunJobIDs: rec.RerunJobIDs, ObservedAt: now, Message: detail}
+	job.Recovery = &contract.Recovery{Status: strings.TrimPrefix(kind, "recovery_"), RetryAttempt: rec.RetryAttempt, RerunJobIDs: rec.RerunJobIDs, Attribution: rec.Attribution, ObservedAt: now, Message: detail}
 	if err := j.Put(job); err != nil {
 		return err
 	}
@@ -191,11 +190,18 @@ func recoveryEvent(st *state, j jobs, rec recoveryCandidate, kind, detail string
 		status = "uncertain"
 	}
 	id := "recovery-" + strconv.FormatInt(job.ID, 10)
-	affected := append([]int64{job.ID}, rec.RerunJobIDs...)
+	affected := []int64{job.ID}
+	if rec.Attribution != nil {
+		for _, id := range rec.Attribution.ExecutedJobIDs {
+			if id != job.ID {
+				affected = append(affected, id)
+			}
+		}
+	}
 	op := contract.Operation{OperationPreview: contract.OperationPreview{Kind: "recover_job", Target: strconv.FormatInt(job.ID, 10)},
 		ID: id, Actor: "system", Project: rec.Project, InstallationID: job.InstallationID, Status: status,
 		CreatedAt: rec.DetectedAt.UTC(), ExpiresAt: rec.DetectedAt.Add(30 * time.Minute).UTC(), UpdatedAt: now,
-		AffectedJobs: affected, Message: detail,
+		AffectedJobs: affected, Message: detail, RecoveryAttribution: rec.Attribution,
 	}
 	return saveOperation(j, operationRecord{Operation: op, RunAttempt: rec.Attempt})
 }
@@ -258,15 +264,15 @@ func (s *Server) reconcileRecovery(ctx context.Context) error {
 				slog.Warn("GitHub retry jobs observation unavailable", "error", err)
 				continue
 			}
-			ids := make([]string, 0, len(jobs))
-			rec.RetryAttempt = attempt
-			for _, job := range jobs {
-				rec.RerunJobIDs = append(rec.RerunJobIDs, job.ID)
-				ids = append(ids, strconv.FormatInt(job.ID, 10))
+			prior, err := api.RunJobs(ctx, rec.RunID, rec.Attempt)
+			if err != nil {
+				slog.Warn("GitHub original attempt jobs unavailable; retry execution attribution incomplete", "error", err)
+				prior = nil
 			}
-			sort.Strings(ids)
-			sort.Slice(rec.RerunJobIDs, func(i, j int) bool { return rec.RerunJobIDs[i] < rec.RerunJobIDs[j] })
-			if err := s.recoveryResult(ctx, rec, "recovery_observed", fmt.Sprintf("GitHub attempt %d ran jobs %s", attempt, strings.Join(ids, ", ")), now); err != nil {
+			rec.RetryAttempt = attempt
+			rec.Attribution = attributeRetry(rec, prior, jobs)
+			rec.RerunJobIDs = append([]int64(nil), rec.Attribution.AttemptJobIDs...)
+			if err := s.recoveryResult(ctx, rec, "recovery_observed", attributionMessage(attempt, rec.Attribution), now); err != nil {
 				return err
 			}
 			continue
