@@ -213,13 +213,21 @@ func (h *sharedHost) runSlot(ctx context.Context, assignment contract.ContainerA
 	heartbeat := time.NewTicker(10 * time.Second)
 	defer heartbeat.Stop()
 	canceled := false
+	lastInspection := time.Now()
 	for {
 		observed, inspectErr := h.runtime.Inspect(ctx, handle)
 		if inspectErr == nil {
+			lastInspection = time.Now()
 			state = observed
 			if !state.Running && !state.FinishedAt.IsZero() {
 				break
 			}
+			if !state.Running && state.StartedAt.IsZero() && time.Since(start) > 2*time.Minute {
+				break
+			}
+		}
+		if time.Since(lastInspection) > 2*time.Minute {
+			break
 		}
 		if sample, sampleErr := h.runtime.SampleUsage(ctx, handle); sampleErr == nil && sample.Complete {
 			latest = sample

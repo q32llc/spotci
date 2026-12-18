@@ -246,7 +246,7 @@ func (a *GitHubApp) RegisterContainer(ctx context.Context, name string, job cont
 	if err := a.VerifyContainerRoute(ctx, job, route, config); err != nil {
 		return Registration{}, err
 	}
-	return a.registerLabels(ctx, name, config.RunnerGroupID, []string{"self-hosted", "Linux", "X64", routeLabel(route, job)})
+	return a.registerLabels(ctx, name, config.RunnerGroupID, []string{"self-hosted", "Linux", "X64", routeLabel(route, job), regionLabelPrefix + a.cfg.Region, regionLabelPrefix + "primary"})
 }
 func (a *GitHubApp) RegisterVMRoute(ctx context.Context, name, label, location string) (Registration, error) {
 	if !routePattern.MatchString(label) {
@@ -268,6 +268,13 @@ func (s *Server) selectExecution(ctx context.Context, job contract.Job) *contrac
 	}
 	if !s.cfg.Containers.Enabled {
 		return vm("Container pools are disabled; using a disposable VM.")
+	}
+	// Container runners intentionally lack the generic spotci label so a
+	// different approved workflow job cannot accidentally match the slot.
+	for _, label := range job.Labels {
+		if label != "self-hosted" && label != "Linux" && label != "X64" && label != containerRouteLabel(job.Labels) && label != regionLabelPrefix+s.cfg.Region && label != regionLabelPrefix+"primary" {
+			return vm("The requested runner labels require the disposable VM executor.")
+		}
 	}
 	route, ok := s.cfg.Containers.route(job)
 	if !ok {
