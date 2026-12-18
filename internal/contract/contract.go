@@ -1,0 +1,51 @@
+// Package contract defines the versioned wire formats shared by SpotCI services.
+package contract
+
+import "time"
+
+const (
+	HealthPath    = "/health"
+	WebhookPath   = "/webhooks/github"
+	ReconcilePath = "/reconcile"
+	WorkerPath    = "/v1/worker/events"
+	JobsPath      = "/v1/jobs/"
+)
+
+type Event struct {
+	Kind   string    `json:"kind"`
+	At     time.Time `json:"at"`
+	Source string    `json:"source"`
+	Detail string    `json:"detail,omitempty"`
+}
+
+type Job struct {
+	ID             int64   `json:"id"`
+	InstallationID int64   `json:"installation_id"`
+	Repository     string  `json:"repository"`
+	RunID          int64   `json:"run_id"`
+	Attempt        int     `json:"attempt"`
+	SHA            string  `json:"sha"`
+	Name           string  `json:"name"`
+	Status         string  `json:"status"`
+	Conclusion     string  `json:"conclusion,omitempty"`
+	GitHubURL      string  `json:"github_url"`
+	RunnerID       int64   `json:"runner_id,omitempty"`
+	RunnerName     string  `json:"runner_name,omitempty"`
+	InstanceID     string  `json:"instance_id,omitempty"`
+	Generation     int64   `json:"generation,omitempty"`
+	Events         []Event `json:"events"`
+}
+
+type WorkerEvent struct {
+	InstanceID   string `json:"instance_id"`
+	InstanceName string `json:"instance_name"`
+	Generation   int64  `json:"generation"`
+	Kind         string `json:"kind"` // boot, claim, heartbeat, exit
+}
+
+type WorkerResponse struct {
+	Generation int64  `json:"generation"`
+	Action     string `json:"action"` // wait, run, retire
+	JIT        string `json:"jit,omitempty"`
+	RunnerName string `json:"runner_name,omitempty"`
+}

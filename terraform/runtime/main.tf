@@ -1,0 +1,223 @@
+terraform {
+  required_version = ">= 1.8"
+  required_providers {
+    google = {
+      source  = "hashicorp/google"
+      version = "~> 8.10.0"
+    }
+  }
+  backend "gcs" {}
+}
+
+variable "project" { type = string }
+variable "region" { type = string }
+variable "zone" { type = string }
+variable "service_image" { type = string }
+variable "runner_image" { type = string }
+variable "github_org" { type = string }
+variable "github_repository" { type = string }
+variable "github_app_id" { type = string }
+variable "github_installation_id" { type = string }
+variable "github_runner_group_id" { type = string }
+variable "viewer_member" { type = string }
+variable "machine_type" {
+  type    = string
+  default = "e2-standard-2"
+}
+provider "google" {
+  project = var.project
+  region  = var.region
+}
+data "google_project" "target" { project_id = var.project }
+locals {
+  project_number   = data.google_project.target.number
+  controller_url   = "https://spotci-controller-${local.project_number}.${var.region}.run.app"
+  console_audience = "/projects/${local.project_number}/locations/${var.region}/services/spotci-console"
+  accounts         = { for role in ["webhook", "controller", "worker", "tasks", "console"] : role => "spotci-${role}@${var.project}.iam.gserviceaccount.com" }
+  common_env = {
+    PROJECT_ID             = var.project
+    REGION                 = var.region
+    POOL_NAME              = "spotci-workers"
+    GITHUB_ORG             = var.github_org
+    GITHUB_REPOSITORY      = var.github_repository
+    GITHUB_APP_ID          = var.github_app_id
+    GITHUB_INSTALLATION_ID = var.github_installation_id
+    GITHUB_RUNNER_GROUP_ID = var.github_runner_group_id
+    CONTROLLER_URL         = local.controller_url
+    TASK_QUEUE             = "spotci-reconcile"
+    TASK_SERVICE_ACCOUNT   = local.accounts.tasks
+    WORKER_SERVICE_ACCOUNT = local.accounts.worker
+    API_SERVICE_ACCOUNT    = local.accounts.console
+    HISTORY_BUCKET         = "${var.project}-spotci-history"
+  }
+}
+
+resource "google_cloud_run_v2_service" "controller" {
+  for_each            = toset(["webhook", "controller"])
+  name                = "spotci-${each.key}"
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  deletion_protection = false
+  template {
+    service_account = local.accounts[each.key]
+    scaling { max_instance_count = 2 }
+    containers {
+      image   = var.service_image
+      command = ["/controller"]
+      dynamic "env" {
+        for_each = merge(local.common_env, { MODE = each.key }, each.key == "webhook" ? { GITHUB_WEBHOOK_SECRET_FILE = "/secrets/webhook/value" } : { GITHUB_PRIVATE_KEY_FILE = "/secrets/app/value" })
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      volume_mounts {
+        name       = "app-secret"
+        mount_path = each.key == "webhook" ? "/secrets/webhook" : "/secrets/app"
+      }
+      startup_probe {
+        http_get { path = "/health" }
+        period_seconds    = 5
+        failure_threshold = 12
+      }
+    }
+    volumes {
+      name = "app-secret"
+      secret {
+        secret = each.key == "webhook" ? "spotci-github-webhook-secret" : "spotci-github-app-key"
+        items {
+          version = "latest"
+          path    = "value"
+        }
+      }
+    }
+  }
+}
+resource "google_cloud_run_v2_service_iam_member" "webhook" {
+  location = var.region
+  name     = google_cloud_run_v2_service.controller["webhook"].name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
+}
+resource "google_cloud_run_v2_service_iam_member" "controller" {
+  for_each = toset(["worker", "tasks", "console"])
+  location = var.region
+  name     = google_cloud_run_v2_service.controller["controller"].name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:${local.accounts[each.key]}"
+}
+resource "google_cloud_run_v2_service" "console" {
+  name                = "spotci-console"
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  iap_enabled         = true
+  deletion_protection = false
+  template {
+    service_account = local.accounts.console
+    scaling { max_instance_count = 2 }
+    containers {
+      image   = var.service_image
+      command = ["/console"]
+      env {
+        name  = "CONTROLLER_URL"
+        value = local.controller_url
+      }
+      env {
+        name  = "IAP_AUDIENCE"
+        value = local.console_audience
+      }
+      env {
+        name  = "PROJECT_ID"
+        value = var.project
+      }
+      startup_probe {
+        http_get { path = "/health" }
+        period_seconds    = 5
+        failure_threshold = 12
+      }
+    }
+  }
+}
+resource "google_cloud_run_v2_service_iam_member" "console_iap" {
+  location = var.region
+  name     = google_cloud_run_v2_service.console.name
+  role     = "roles/run.invoker"
+  member   = "serviceAccount:service-${local.project_number}@gcp-sa-iap.iam.gserviceaccount.com"
+}
+resource "google_iap_web_cloud_run_service_iam_member" "console_viewer" {
+  project                = var.project
+  location               = var.region
+  cloud_run_service_name = google_cloud_run_v2_service.console.name
+  role                   = "roles/iap.httpsResourceAccessor"
+  member                 = var.viewer_member
+}
+resource "google_cloud_scheduler_job" "reconcile" {
+  region   = var.region
+  name     = "spotci-reconcile"
+  schedule = "* * * * *"
+  http_target {
+    uri         = "${local.controller_url}/reconcile"
+    http_method = "POST"
+    oidc_token {
+      service_account_email = local.accounts.tasks
+      audience              = local.controller_url
+    }
+  }
+}
+
+resource "google_compute_instance_template" "worker" {
+  name_prefix  = "spotci-worker-"
+  machine_type = var.machine_type
+  region       = var.region
+  disk {
+    source_image = var.runner_image
+    boot         = true
+    auto_delete  = true
+    disk_size_gb = 30
+    disk_type    = "pd-balanced"
+  }
+  network_interface {
+    subnetwork = "projects/${var.project}/regions/${var.region}/subnetworks/spotci-workers"
+    access_config {}
+  }
+  metadata = {
+    "spotci-controller-url"  = local.controller_url
+    "block-project-ssh-keys" = "true"
+  }
+  scheduling {
+    provisioning_model          = "SPOT"
+    preemptible                 = true
+    automatic_restart           = false
+    on_host_maintenance         = "TERMINATE"
+    instance_termination_action = "DELETE"
+  }
+  service_account {
+    email  = local.accounts.worker
+    scopes = ["cloud-platform"]
+  }
+  shielded_instance_config {
+    enable_secure_boot          = true
+    enable_vtpm                 = true
+    enable_integrity_monitoring = true
+  }
+  lifecycle { create_before_destroy = true }
+  labels = { spotci = "worker" }
+}
+resource "google_compute_region_instance_group_manager" "worker" {
+  name                      = "spotci-workers"
+  base_instance_name        = "spotci-worker"
+  region                    = var.region
+  distribution_policy_zones = [var.zone]
+  target_size               = 0
+  version { instance_template = google_compute_instance_template.worker.self_link }
+  update_policy {
+    type                  = "OPPORTUNISTIC"
+    minimal_action        = "REPLACE"
+    max_surge_fixed       = 0
+    max_unavailable_fixed = 1
+  }
+  lifecycle { ignore_changes = [target_size] }
+}
+output "webhook_url" { value = "${google_cloud_run_v2_service.controller["webhook"].uri}/webhooks/github" }
+output "controller_url" { value = local.controller_url }
+output "console_url" { value = google_cloud_run_v2_service.console.uri }

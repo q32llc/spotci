@@ -1,0 +1,387 @@
+package platform
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/q32llc/spotci/internal/contract"
+	"google.golang.org/api/idtoken"
+)
+
+type Config struct {
+	Mode, Project, Region, Pool, Org, Repository, AppID, PrivateKeyFile, WebhookSecretFile, ControllerURL, Queue, TaskSA, WorkerSA, APISA string
+	InstallationID, RunnerGroupID                                                                                                         int64
+}
+
+func ConfigFromEnv() (Config, error) {
+	c := Config{Mode: os.Getenv("MODE"), Project: os.Getenv("PROJECT_ID"), Region: os.Getenv("REGION"), Pool: os.Getenv("POOL_NAME"), Org: os.Getenv("GITHUB_ORG"), Repository: os.Getenv("GITHUB_REPOSITORY"), AppID: os.Getenv("GITHUB_APP_ID"), PrivateKeyFile: os.Getenv("GITHUB_PRIVATE_KEY_FILE"), WebhookSecretFile: os.Getenv("GITHUB_WEBHOOK_SECRET_FILE"), ControllerURL: strings.TrimRight(os.Getenv("CONTROLLER_URL"), "/"), Queue: os.Getenv("TASK_QUEUE"), TaskSA: os.Getenv("TASK_SERVICE_ACCOUNT"), WorkerSA: os.Getenv("WORKER_SERVICE_ACCOUNT"), APISA: os.Getenv("API_SERVICE_ACCOUNT")}
+	c.InstallationID, _ = strconv.ParseInt(os.Getenv("GITHUB_INSTALLATION_ID"), 10, 64)
+	c.RunnerGroupID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUNNER_GROUP_ID"), 10, 64)
+	if c.Mode != "controller" && c.Mode != "webhook" {
+		return c, errors.New("MODE must be controller or webhook")
+	}
+	if c.Project == "" || c.Region == "" || c.Pool == "" || c.ControllerURL == "" || c.Queue == "" || c.TaskSA == "" || c.InstallationID <= 0 || c.Org == "" || !strings.HasPrefix(strings.ToLower(c.Repository), strings.ToLower(c.Org)+"/") {
+		return c, errors.New("missing or invalid required installation settings")
+	}
+	if c.Mode == "controller" && (c.WorkerSA == "" || c.APISA == "" || c.AppID == "" || c.PrivateKeyFile == "" || c.RunnerGroupID <= 0) {
+		return c, errors.New("missing controller settings")
+	}
+	if c.Mode == "webhook" && c.WebhookSecretFile == "" {
+		return c, errors.New("missing webhook secret file")
+	}
+	return c, nil
+}
+
+type identity struct{ Email, Project, InstanceID, InstanceName string }
+type verifyIdentity func(context.Context, string, string) (identity, error)
+
+func googleIdentity(ctx context.Context, token, audience string) (identity, error) {
+	p, err := idtoken.Validate(ctx, token, audience)
+	if err != nil {
+		return identity{}, err
+	}
+	if p.Issuer != "https://accounts.google.com" && p.Issuer != "accounts.google.com" {
+		return identity{}, errors.New("unexpected token issuer")
+	}
+	str := func(m map[string]any, k string) string {
+		if v, ok := m[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	google, _ := p.Claims["google"].(map[string]any)
+	compute, _ := google["compute_engine"].(map[string]any)
+	return identity{Email: str(p.Claims, "email"), Project: str(compute, "project_id"), InstanceID: str(compute, "instance_id"), InstanceName: str(compute, "instance_name")}, nil
+}
+
+type Server struct {
+	cfg           Config
+	store         Store
+	provider      Provider
+	github        GitHub
+	dispatcher    Dispatcher
+	webhookSecret []byte
+	verify        verifyIdentity
+	now           func() time.Time
+}
+
+func NewServer(ctx context.Context, cfg Config) (*Server, error) {
+	store, err := NewDatastore(ctx, cfg.Project, cfg.Pool)
+	if err != nil {
+		return nil, err
+	}
+	cloud, err := NewGCP(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	s := &Server{cfg: cfg, store: store, provider: cloud, dispatcher: cloud, verify: googleIdentity, now: time.Now}
+	if cfg.Mode == "webhook" {
+		s.webhookSecret, err = os.ReadFile(cfg.WebhookSecretFile)
+		if err != nil {
+			return nil, err
+		}
+		s.webhookSecret = []byte(strings.TrimSpace(string(s.webhookSecret)))
+		if len(s.webhookSecret) == 0 {
+			return nil, errors.New("empty webhook secret")
+		}
+	} else {
+		s.github, err = NewGitHubApp(cfg)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return s, nil
+}
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+contract.HealthPath, func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "ok\n")
+	})
+	if s.cfg.Mode == "webhook" {
+		mux.HandleFunc("POST "+contract.WebhookPath, s.webhook)
+	} else {
+		mux.HandleFunc("POST "+contract.ReconcilePath, s.reconcileHTTP)
+		mux.HandleFunc("POST "+contract.WorkerPath, s.workerHTTP)
+		mux.HandleFunc("GET "+contract.JobsPath+"{id}", s.jobHTTP)
+	}
+	return mux
+}
+func (s *Server) authorize(r *http.Request, sa string) (identity, error) {
+	token := r.Header.Get("X-SpotCI-Identity")
+	if token == "" {
+		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	}
+	if token == "" || sa == "" {
+		return identity{}, errors.New("missing identity")
+	}
+	id, err := s.verify(r.Context(), token, s.cfg.ControllerURL)
+	if err != nil || id.Email != sa {
+		return identity{}, errors.New("identity denied")
+	}
+	return id, nil
+}
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(v)
+}
+func fail(w http.ResponseWriter, status int, msg string) { http.Error(w, msg, status) }
+func (s *Server) reconcileHTTP(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.authorize(r, s.cfg.TaskSA); err != nil {
+		fail(w, 403, "identity denied")
+		return
+	}
+	if err := s.Reconcile(r.Context()); err != nil {
+		if !errors.Is(err, errBusy) {
+			slog.Warn("reconcile failed", "error", err)
+		}
+		fail(w, 503, "retry reconcile")
+		return
+	}
+	w.WriteHeader(204)
+}
+func (s *Server) workerHTTP(w http.ResponseWriter, r *http.Request) {
+	id, err := s.authorize(r, s.cfg.WorkerSA)
+	if err != nil {
+		fail(w, 403, "identity denied")
+		return
+	}
+	var event contract.WorkerEvent
+	if err = json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&event); err != nil {
+		fail(w, 400, "invalid worker event")
+		return
+	}
+	if id.Project != s.cfg.Project || id.InstanceID == "" || id.InstanceID != event.InstanceID || id.InstanceName != event.InstanceName || event.Generation != 1 {
+		fail(w, 403, "worker identity mismatch")
+		return
+	}
+	result, err := s.Worker(r.Context(), event)
+	if err != nil {
+		if !errors.Is(err, errBusy) {
+			slog.Warn("worker request failed", "error", err)
+		}
+		fail(w, 503, "retry worker event")
+		return
+	}
+	writeJSON(w, result)
+}
+func (s *Server) jobHTTP(w http.ResponseWriter, r *http.Request) {
+	if _, err := s.authorize(r, s.cfg.APISA); err != nil {
+		fail(w, 403, "identity denied")
+		return
+	}
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		fail(w, 400, "invalid job id")
+		return
+	}
+	job, err := s.store.GetJob(r.Context(), id)
+	if errors.Is(err, ErrNotFound) {
+		fail(w, 404, "job not found")
+		return
+	}
+	if err != nil {
+		fail(w, 503, "job unavailable")
+		return
+	}
+	writeJSON(w, job)
+}
+
+type githubJob struct {
+	ID          int64     `json:"id"`
+	RunID       int64     `json:"run_id"`
+	Attempt     int       `json:"run_attempt"`
+	HeadSHA     string    `json:"head_sha"`
+	Name        string    `json:"name"`
+	Status      string    `json:"status"`
+	Conclusion  string    `json:"conclusion"`
+	HTMLURL     string    `json:"html_url"`
+	RunnerID    int64     `json:"runner_id"`
+	RunnerName  string    `json:"runner_name"`
+	Labels      []string  `json:"labels"`
+	CreatedAt   time.Time `json:"created_at"`
+	StartedAt   time.Time `json:"started_at"`
+	CompletedAt time.Time `json:"completed_at"`
+}
+
+func (j githubJob) contract(installation int64, repository string) contract.Job {
+	return contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
+}
+func hasLabel(labels []string, label string) bool {
+	for _, l := range labels {
+		if l == label {
+			return true
+		}
+	}
+	return false
+}
+func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 2<<20))
+	if err != nil {
+		fail(w, 400, "invalid delivery body")
+		return
+	}
+	mac := hmac.New(sha256.New, s.webhookSecret)
+	mac.Write(body)
+	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+	if !hmac.Equal([]byte(expected), []byte(r.Header.Get("X-Hub-Signature-256"))) {
+		fail(w, 401, "invalid signature")
+		return
+	}
+	if r.Header.Get("X-GitHub-Event") == "ping" {
+		w.WriteHeader(204)
+		return
+	}
+	if r.Header.Get("X-GitHub-Event") != "workflow_job" {
+		w.WriteHeader(204)
+		return
+	}
+	if r.Header.Get("X-GitHub-Delivery") == "" {
+		fail(w, 400, "missing delivery id")
+		return
+	}
+	var hook struct {
+		Installation struct {
+			ID int64 `json:"id"`
+		} `json:"installation"`
+		Repository struct {
+			FullName string `json:"full_name"`
+			Private  bool   `json:"private"`
+		} `json:"repository"`
+		Action string    `json:"action"`
+		Job    githubJob `json:"workflow_job"`
+	}
+	if err = json.Unmarshal(body, &hook); err != nil {
+		fail(w, 400, "invalid webhook")
+		return
+	}
+	if hook.Installation.ID != s.cfg.InstallationID {
+		fail(w, 403, "installation denied")
+		return
+	}
+	if !hook.Repository.Private || !strings.EqualFold(hook.Repository.FullName, s.cfg.Repository) || !hasLabel(hook.Job.Labels, "spotci") || !hasLabel(hook.Job.Labels, "self-hosted") {
+		w.WriteHeader(204)
+		return
+	}
+	job := hook.Job.contract(hook.Installation.ID, hook.Repository.FullName)
+	if job.ID <= 0 || job.RunID <= 0 || job.Attempt < 0 || rank(job.Status) == 0 || hook.Action != job.Status {
+		fail(w, 400, "invalid job event")
+		return
+	}
+	at := s.now()
+	if err = s.observeJob(r.Context(), job, at, "github webhook"); err != nil {
+		slog.Warn("persist delivery failed", "error", err)
+		fail(w, 503, "retry delivery")
+		return
+	}
+	// Persisted demand can be recovered by Scheduler if this dispatch fails.
+	if err = s.dispatcher.Dispatch(r.Context()); err != nil {
+		slog.Warn("enqueue reconciliation failed", "error", err)
+	}
+	w.WriteHeader(202)
+}
+func rank(status string) int {
+	switch status {
+	case "queued":
+		return 1
+	case "in_progress":
+		return 2
+	case "completed":
+		return 3
+	}
+	return 0
+}
+func addEvent(events []contract.Event, kind string, at time.Time, source, detail string) []contract.Event {
+	for _, e := range events {
+		if e.Kind == kind && e.Detail == detail {
+			return events
+		}
+	}
+	events = append(events, contract.Event{Kind: kind, At: at.UTC(), Source: source, Detail: detail})
+	sort.SliceStable(events, func(i, j int) bool { return events[i].At.Before(events[j].At) })
+	return events
+}
+func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, source string) error {
+	return s.store.Update(ctx, func(st *state, j jobs) error {
+		old, err := j.Get(in.ID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if rank(old.Status) > rank(in.Status) {
+			return nil
+		}
+		if old.ID != 0 && (old.RunID != in.RunID || (old.Attempt != 0 && in.Attempt != 0 && old.Attempt != in.Attempt) || !strings.EqualFold(old.Repository, in.Repository)) {
+			return errors.New("job identity changed")
+		}
+		if old.ID != 0 {
+			if in.Attempt == 0 {
+				in.Attempt = old.Attempt
+			}
+			in.Events = old.Events
+			in.InstanceID = old.InstanceID
+			in.Generation = old.Generation
+			if in.SHA == "" {
+				in.SHA = old.SHA
+			}
+			if in.Name == "" {
+				in.Name = old.Name
+			}
+			if in.GitHubURL == "" {
+				in.GitHubURL = old.GitHubURL
+			}
+			if in.RunnerID == 0 {
+				in.RunnerID = old.RunnerID
+			}
+			if in.RunnerName == "" {
+				in.RunnerName = old.RunnerName
+			}
+			if in.Conclusion == "" {
+				in.Conclusion = old.Conclusion
+			}
+		}
+		if rank(in.Status) > rank(old.Status) {
+			kind := in.Status
+			if kind == "in_progress" {
+				kind = "running"
+			}
+			if kind == "completed" {
+				kind = "finished"
+			}
+			in.Events = addEvent(in.Events, kind, at, source, in.Conclusion)
+		}
+		if wr := st.Worker; wr != nil && wr.RunnerName != "" && in.RunnerName == wr.RunnerName && rank(in.Status) >= 2 && (wr.Assigned == 0 || wr.Assigned == in.ID) {
+			wr.Assigned = in.ID
+			in.InstanceID = wr.InstanceID
+			in.Generation = wr.Generation
+			for _, e := range wr.Events {
+				in.Events = addEvent(in.Events, e.Kind, e.At, e.Source, e.Detail)
+			}
+			if in.Status == "completed" {
+				wr.Phase = "retire"
+			}
+		}
+		if in.Status == "completed" {
+			delete(st.Active, in.ID)
+		} else {
+			st.Active[in.ID] = true
+		}
+		return j.Put(in)
+	})
+}
+func randomOwner() string {
+	return rand.Text()
+}

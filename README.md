@@ -19,3 +19,56 @@ Enterprise extensions can coordinate multiple installations, enforce organizatio
 ## License
 
 [Apache License 2.0](LICENSE)
+
+## Install
+
+Phase C1 currently targets one selected private repository and a single disposable Spot VM at a time. Use a dedicated Google Cloud project with billing enabled, a region and zone with compute quota, and a GitHub organization where you can manage a GitHub App and runner group.
+
+Use Go 1.26+, Terraform 1.8+, gcloud, Git, jq and Python 3. Authenticate gcloud and its Application Default Credentials as the intended project administrator. Verify the target project and billing identity before continuing.
+
+Create the independent deployment foundation from a checkout of the trusted revision:
+
+```sh
+make bootstrap PROJECT=my-ci-project REGION=us-central1 FOUNDATION_ONLY=1
+```
+
+Create a private organization-owned GitHub App with a `workflow_job` webhook, Actions read permission on the selected repository, and organization Self-hosted runners write permission. Its webhook URL will be `https://spotci-webhook-PROJECT_NUMBER.REGION.run.app/webhooks/github`. Create a runner group restricted to the selected private repository and disallow public repositories. Install the App on that repository, then record the App ID, installation ID and group ID.
+
+Store the App PEM and webhook secret directly in the foundation's Secret Manager secrets. Supply secret bytes via protected local files or stdin. Keep credentials out of the checkout and Terraform configuration.
+
+```sh
+gcloud secrets versions add spotci-github-app-key --project=my-ci-project --data-file=/path/to/app.pem
+gcloud secrets versions add spotci-github-webhook-secret --project=my-ci-project --data-file=/path/to/webhook-secret
+```
+
+Deploy the selected revision using the same bootstrap command used for manual recovery:
+
+```sh
+make bootstrap PROJECT=my-ci-project REGION=us-central1 ZONE=us-central1-a \
+  GITHUB_ORG=my-org GITHUB_REPOSITORY=my-org/private-repo \
+  GITHUB_APP_ID=123 GITHUB_INSTALLATION_ID=456 GITHUB_RUNNER_GROUP_ID=789 \
+  VIEWER_MEMBER=user:operator@example.com
+```
+
+The bootstrap tests the revision, builds a digest-pinned service image and immutable runner image, applies Terraform, checks Cloud Run readiness and saves a release manifest in the project state bucket. The first IAP configuration in a project outside a Google Cloud organization may require initial OAuth setup through Cloud Console. Enable IAP on the console service and grant the intended user access. Use the printed console URL for job lookup.
+
+Run a workflow with the label:
+
+```yaml
+jobs:
+  smoke:
+    runs-on: [self-hosted, spotci]
+    steps:
+      - run: echo "Hello from a disposable SpotCI worker"
+```
+
+Set `SPOTCI_URL` to the authenticated console origin. Use `make build` to compile the CLI. The job detail URL is `/jobs/<GitHub job ID>`.
+
+```sh
+bin/spotci jobs get 123456 --json
+bin/spotci mcp serve --stdio
+```
+
+The CLI accepts an IAP-compatible short-lived identity token in `SPOTCI_ID_TOKEN`; programmatic Google IAP access may require configuring an allowlisted OAuth client. See [Google IAP programmatic authentication](https://cloud.google.com/iap/docs/authentication-howto).
+
+Keep the runner pool at zero when idle. The foundation retains the state and build buckets, registry, database, secrets and identities. Set a project-scoped billing budget and verify quota and idle costs before provisioning. Review the Terraform plan and the printed target before each deployment.

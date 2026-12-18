@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{if .Job}}{{.Job.Name}} · {{end}}SpotCI</title>
+<link rel="icon" href="/assets/spotci.png" type="image/png">
+<link rel="stylesheet" href="/assets/style.css">
+<script src="/assets/view.js" defer></script>
+</head>
+<body>
+<header class="nav"><div class="shell bar">
+<a class="brand" href="/"><img src="/assets/spotci.png" alt="" width="44" height="44">SpotCI</a>
+<div class="identity">{{if .Project}}<span>{{.Project}}</span>{{end}}{{if .Account}}<small>{{.Account}}</small>{{end}}</div>
+</div></header>
+<main class="shell">
+{{if .Job}}
+<div class="trail"><a href="/">Jobs</a> <span aria-hidden="true">/</span> {{.Job.Repository}}</div>
+<section class="job">
+<div class="title">{{if .Job.Name}}<h1>{{.Job.Name}}</h1>{{else}}<h1>Job {{.Job.ID}}</h1>{{end}}
+<span class="status {{state .Job}}"><span class="dot" aria-hidden="true"></span>{{status .Job}}</span></div>
+<p class="meta">{{.Job.Repository}} · Run {{.Job.RunID}} · Attempt {{.Job.Attempt}}</p>
+{{if .Job.GitHubURL}}<a class="button secondary" href="{{.Job.GitHubURL}}">Open in GitHub ↗</a>{{end}}
+</section>
+<section class="card">
+<h2>Timeline</h2>
+<p class="muted">Observed lifecycle events from GitHub and SpotCI.</p>
+<div id="observations">
+{{if .Job.Events}}
+<ol class="timeline">{{range .Job.Events}}
+<li><div class="mark" aria-hidden="true"></div><div class="event"><strong>{{label .Kind}}</strong>{{if .Detail}}<p>{{.Detail}}</p>{{end}}<small>{{.Source}}</small></div><div class="time"><strong>{{elapsed $.Job.Events .At}}</strong><small>{{stamp .At}}</small></div></li>
+{{end}}</ol>
+{{else}}<p role="status" class="notice">No lifecycle observations have arrived yet.</p>{{end}}
+</div>
+<div class="refresh"><p id="freshness" aria-live="polite" role="status">Observations loaded.</p><button type="button" id="refresh">Refresh timeline</button></div>
+</section>
+<details class="card" id="execution"><summary>Execution details</summary>
+<dl>
+<dt>GitHub job ID</dt><dd>{{.Job.ID}}</dd>
+<dt>Commit SHA</dt><dd>{{if .Job.SHA}}{{.Job.SHA}}{{else}}Unknown{{end}}</dd>
+<dt>Runner</dt><dd>{{if .Job.RunnerName}}{{.Job.RunnerName}}{{else}}Not observed{{end}}</dd>
+<dt>Instance ID</dt><dd>{{if .Job.InstanceID}}{{.Job.InstanceID}}{{else}}Not observed{{end}}</dd>
+<dt>Worker generation</dt><dd>{{if .Job.Generation}}{{.Job.Generation}}{{else}}Not observed{{end}}</dd>
+</dl>
+</details>
+{{else}}
+<section class="card empty">
+<h1>Look up a job</h1>
+{{if .Error}}<p class="notice" role="alert">{{.Error}}</p>{{else}}<p>Enter the GitHub Actions job ID from its job URL to see SpotCI’s observations.</p>{{end}}
+<form id="lookup" action="/lookup" method="get"><label for="job">GitHub job ID</label><div class="search"><input id="job" name="id" inputmode="numeric" pattern="[0-9]+" required placeholder="18432"><button type="submit">View timeline</button></div></form>
+<p class="muted">In your workflow, use <code>runs-on: [self-hosted, spotci]</code>.</p>
+</section>
+{{end}}
+</main>
+</body>
+</html>

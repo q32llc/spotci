@@ -1,0 +1,134 @@
+package platform
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"golang.org/x/oauth2/google"
+)
+
+type Instance struct {
+	ID     string
+	Name   string
+	URL    string
+	Action string
+}
+type Observation struct {
+	Target    int
+	Instances []Instance
+}
+type Provider interface {
+	Observe(context.Context) (Observation, error)
+	Resize(context.Context, int) error
+	Delete(context.Context, Instance) error
+}
+type Dispatcher interface{ Dispatch(context.Context) error }
+
+type GCP struct {
+	http                                             *http.Client
+	project, region, pool, queue, controller, taskSA string
+}
+
+func NewGCP(ctx context.Context, cfg Config) (*GCP, error) {
+	client, err := google.DefaultClient(ctx, "https://www.googleapis.com/auth/cloud-platform")
+	if err != nil {
+		return nil, err
+	}
+	return &GCP{http: client, project: cfg.Project, region: cfg.Region, pool: cfg.Pool, queue: cfg.Queue, controller: cfg.ControllerURL, taskSA: cfg.TaskSA}, nil
+}
+func (g *GCP) group() string {
+	return fmt.Sprintf("https://compute.googleapis.com/compute/v1/projects/%s/regions/%s/instanceGroupManagers/%s", g.project, g.region, g.pool)
+}
+func (g *GCP) Observe(ctx context.Context) (Observation, error) {
+	var group struct {
+		TargetSize int `json:"targetSize"`
+	}
+	if err := request(ctx, g.http, http.MethodGet, g.group(), "", nil, &group); err != nil {
+		return Observation{}, err
+	}
+	var list struct {
+		ManagedInstances []struct {
+			Instance      string `json:"instance"`
+			ID            string `json:"id"`
+			CurrentAction string `json:"currentAction"`
+		} `json:"managedInstances"`
+	}
+	if err := request(ctx, g.http, http.MethodPost, g.group()+"/listManagedInstances", "", map[string]any{}, &list); err != nil {
+		return Observation{}, err
+	}
+	out := Observation{Target: group.TargetSize}
+	for _, m := range list.ManagedInstances {
+		name := m.Instance[strings.LastIndex(m.Instance, "/")+1:]
+		id := m.ID
+		if id == "" && m.CurrentAction == "NONE" {
+			var instance struct {
+				ID string `json:"id"`
+			}
+			if err := request(ctx, g.http, http.MethodGet, m.Instance, "", nil, &instance); err != nil {
+				return Observation{}, err
+			}
+			id = instance.ID
+		}
+		out.Instances = append(out.Instances, Instance{ID: id, Name: name, URL: m.Instance, Action: m.CurrentAction})
+	}
+	return out, nil
+}
+func (g *GCP) Resize(ctx context.Context, n int) error {
+	if n < 0 || n > 1 {
+		return fmt.Errorf("capacity outside pilot bounds: %d", n)
+	}
+	return request(ctx, g.http, http.MethodPost, g.group()+"/resize?size="+strconv.Itoa(n), "", nil, nil)
+}
+func (g *GCP) Delete(ctx context.Context, instance Instance) error {
+	return request(ctx, g.http, http.MethodPost, g.group()+"/deleteInstances", "", map[string]any{"instances": []string{instance.URL}}, nil)
+}
+func (g *GCP) Dispatch(ctx context.Context) error {
+	url := fmt.Sprintf("https://cloudtasks.googleapis.com/v2/projects/%s/locations/%s/queues/%s/tasks", g.project, g.region, g.queue)
+	body := map[string]any{"task": map[string]any{"httpRequest": map[string]any{"httpMethod": "POST", "url": g.controller + "/reconcile", "oidcToken": map[string]string{"serviceAccountEmail": g.taskSA, "audience": g.controller}}}}
+	return request(ctx, g.http, http.MethodPost, url, "", body, nil)
+}
+
+type httpError struct{ Status int }
+
+func (e *httpError) Error() string { return fmt.Sprintf("remote HTTP %d", e.Status) }
+func request(ctx context.Context, client *http.Client, method, url, token string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		data, err := json.Marshal(in)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(data)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	if err != nil {
+		return err
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Accept", "application/vnd.github+json")
+		req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		return &httpError{res.StatusCode}
+	}
+	if out != nil {
+		return json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(out)
+	}
+	_, err = io.Copy(io.Discard, res.Body)
+	return err
+}

@@ -1,0 +1,71 @@
+name: Core CI
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  pr:
+    if: github.event_name == 'pull_request'
+    name: Core build on GitHub-hosted
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go test -race ./... && go build ./...
+  main:
+    if: github.event_name == 'push'
+    name: Core build on SpotCI via private relay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Dispatch and verify private execution
+        env:
+          GH_TOKEN: ${{ secrets.SPOTCI_DISPATCH_TOKEN }}
+          PRIVATE_REPO: q32llc/spotci-enterprise
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ -n "$GH_TOKEN" ]] || { echo 'Configure SPOTCI_DISPATCH_TOKEN for the private relay'; exit 1; }
+          request="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          gh workflow run core-relay.yml --repo "$PRIVATE_REPO" --ref main \
+            -f "core_sha=$GITHUB_SHA" -f "request_id=$request" >/dev/null
+          run_id=
+          deadline=$((SECONDS + 3300))
+          while (( SECONDS < deadline )); do
+            run_id=$(gh run list --repo "$PRIVATE_REPO" --workflow core-relay.yml --event workflow_dispatch \
+              --limit 100 --json databaseId,displayTitle | jq -r --arg title "Core $GITHUB_SHA ($request)" \
+              '.[] | select(.displayTitle == $title) | .databaseId' | head -1)
+            [[ -z "$run_id" ]] || break
+            sleep 5
+          done
+          [[ -n "$run_id" ]] || { echo 'Private build did not appear'; exit 1; }
+          result='{"status":"waiting"}'
+          while (( SECONDS < deadline )); do
+            result=$(gh run view "$run_id" --repo "$PRIVATE_REPO" --json status,conclusion)
+            [[ "$(jq -r .status <<< "$result")" != completed ]] || break
+            sleep 5
+          done
+          [[ "$(jq -r .status <<< "$result")" == completed ]] || { echo 'Private build did not complete'; exit 1; }
+          # Require a completed job with the requested label and actual runner identity.
+          # Keep private job links, runner IDs and logs out of the public job.
+          jobs=$(gh api "repos/$PRIVATE_REPO/actions/runs/$run_id/jobs?filter=latest")
+          if ! jq -e '.jobs | any(.[]; .name == "Core build on SpotCI" and
+            .status == "completed" and (.labels | index("spotci") != null) and
+            (.runner_name != null and .runner_name != ""))' <<< "$jobs" >/dev/null; then
+            echo 'No SpotCI worker execution evidence was returned'
+            exit 1
+          fi
+          conclusion=$(jq -r .conclusion <<< "$result")
+          {
+            echo "Commit: \`$GITHUB_SHA\`"
+            echo 'Execution backend: SpotCI disposable worker'
+            echo "Result: $conclusion"
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$conclusion" == success ]]

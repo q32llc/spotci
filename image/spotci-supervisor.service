@@ -1,0 +1,16 @@
+[Unit]
+Description=SpotCI disposable GitHub runner supervisor
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/sbin/spotci-worker-isolate
+ExecStart=/usr/local/sbin/spotci-supervisor
+Restart=no
+KillMode=control-group
+TimeoutStopSec=150
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

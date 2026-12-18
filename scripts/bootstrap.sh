@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# Trusted checkout, explicit target, independent of SpotCI workers.
+set -Eeuo pipefail
+cd "$(dirname "$0")/.."
+: "${PROJECT:?set PROJECT to the intended GCP project}"
+: "${REGION:?set REGION to the intended GCP region}"
+GCLOUD=${GCLOUD:-gcloud}
+TF=${TF:-terraform}
+STATE_BUCKET="${PROJECT}-spotci-tfstate"
+export TF_IN_AUTOMATION=1 TF_INPUT=0
+if [[ "$GCLOUD" == *gcloud-erik && -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; then
+  export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/gcloud-erik/application_default_credentials.json"
+fi
+printf 'Target project: %s\nRegion: %s\n' "$PROJECT" "$REGION"
+"$GCLOUD" projects describe "$PROJECT" --format='table(projectId,name,lifecycleState)'
+if [[ $("$GCLOUD" billing projects describe "$PROJECT" --format='value(billingEnabled)') != True ]]; then
+  echo 'Billing must be enabled for the target project.' >&2; exit 1
+fi
+setup_tf() {
+  local root=$1 prefix=$2
+  "$TF" -chdir="$root" init -input=false -reconfigure -backend-config="bucket=$STATE_BUCKET" -backend-config="prefix=$prefix"
+}
+apply_tf() {
+  local root=$1; shift
+  local plan
+  plan=$(mktemp)
+  rm -f "$plan"
+  "$TF" -chdir="$root" plan -input=false -out="$plan" "$@" || { rm -f "$plan"; return 1; }
+  "$TF" -chdir="$root" apply -input=false "$plan" || { rm -f "$plan"; return 1; }
+  rm -f "$plan"
+}
+if [[ ${REUSE_FOUNDATION:-0} != 1 ]]; then
+  "$GCLOUD" services enable artifactregistry.googleapis.com compute.googleapis.com run.googleapis.com cloudtasks.googleapis.com cloudscheduler.googleapis.com datastore.googleapis.com firestore.googleapis.com secretmanager.googleapis.com iam.googleapis.com iamcredentials.googleapis.com iap.googleapis.com cloudbuild.googleapis.com --project="$PROJECT" --quiet
+  if ! "$GCLOUD" storage buckets describe "gs://$STATE_BUCKET" --project="$PROJECT" >/dev/null 2>&1; then
+    "$GCLOUD" storage buckets create "gs://$STATE_BUCKET" --project="$PROJECT" --location="$REGION" --uniform-bucket-level-access --public-access-prevention
+  fi
+  "$GCLOUD" storage buckets update "gs://$STATE_BUCKET" --project="$PROJECT" --versioning
+  setup_tf terraform/foundation foundation
+  apply_tf terraform/foundation -var="project=$PROJECT" -var="region=$REGION"
+else
+  setup_tf terraform/foundation foundation
+  "$TF" -chdir=terraform/foundation output -json >/dev/null
+fi
+if [[ ${FOUNDATION_ONLY:-0} == 1 ]]; then
+  "$TF" -chdir=terraform/foundation output -json
+  exit 0
+fi
+: "${ZONE:?set ZONE to a zone in REGION}"
+[[ "$ZONE" == "$REGION"-* ]] || { echo 'ZONE must be in REGION' >&2; exit 1; }
+if [[ ${BUILD_ONLY:-0} != 1 ]]; then
+  : "${GITHUB_ORG:?set GITHUB_ORG}"
+  : "${GITHUB_REPOSITORY:?set GITHUB_REPOSITORY to owner/name of the selected private repository}"
+  : "${GITHUB_APP_ID:?set GITHUB_APP_ID}"
+  : "${GITHUB_INSTALLATION_ID:?set GITHUB_INSTALLATION_ID}"
+  : "${GITHUB_RUNNER_GROUP_ID:?set GITHUB_RUNNER_GROUP_ID}"
+  : "${VIEWER_MEMBER:?set VIEWER_MEMBER e.g. user:operator@example.com}"
+  for secret in spotci-github-app-key spotci-github-webhook-secret; do
+    [[ $("$GCLOUD" secrets versions list "$secret" --project="$PROJECT" --filter='state=ENABLED' --format='value(name)' --limit=1) ]] || { echo "Add an enabled version to Secret Manager secret $secret" >&2; exit 1; }
+  done
+fi
+revision=$(git rev-parse --verify "${REVISION:-HEAD}^{commit}")
+# Build only a committed revision, with no untracked local config in the context.
+workspace=$(mktemp -d)
+trap 'rm -rf "$workspace"' EXIT
+git archive "$revision" | tar -x -C "$workspace"
+printf 'Building trusted revision %s\n' "$revision"
+(cd "$workspace" && go test -race ./...)
+registry="$REGION-docker.pkg.dev/$PROJECT/spotci"
+release_id="${revision:0:12}-$(date -u +%Y%m%d%H%M%S)"
+image_tag="$registry/service:$release_id"
+build_bucket="${PROJECT}-spotci-build"
+"$GCLOUD" builds submit "$workspace" --project="$PROJECT" --region="$REGION" --config="$workspace/cloudbuild.yaml" \
+  --substitutions="_IMAGE=$image_tag" --gcs-source-staging-dir="gs://$build_bucket/source" \
+  --service-account="projects/$PROJECT/serviceAccounts/spotci-build@$PROJECT.iam.gserviceaccount.com" --quiet
+image_digest=$("$GCLOUD" artifacts docker images describe "$image_tag" --project="$PROJECT" --format='value(image_summary.digest)')
+[[ "$image_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo 'Could not resolve deployed container digest' >&2; exit 1; }
+service_image="$registry/service@$image_digest"
+runner_image=$(cd "$workspace" && GCLOUD="$GCLOUD" IMAGE_BUCKET="$build_bucket" IMAGE_BUILDER_SERVICE_ACCOUNT="spotci-image-builder@$PROJECT.iam.gserviceaccount.com" IMAGE_SUBNETWORK=spotci-workers ./image/build.sh "$PROJECT" "$ZONE" "$release_id")
+[[ "$runner_image" == *"/images/"* ]] || { echo 'Image builder did not return an image URL' >&2; exit 1; }
+if [[ ${BUILD_ONLY:-0} == 1 ]]; then
+  python3 - "$revision" "$service_image" "$runner_image" <<'PYBUILD'
+import json, sys
+print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:])),indent=2))
+PYBUILD
+  exit 0
+fi
+setup_tf terraform/runtime runtime
+runtime_args=(-var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
+manifest="gs://$STATE_BUCKET/releases/healthy.json"
+prior="$workspace/prior.json"
+"$GCLOUD" storage cp "$manifest" "$prior" --project="$PROJECT" >/dev/null 2>&1 || rm -f "$prior"
+healthy() {
+  for name in spotci-controller spotci-webhook spotci-console; do
+    [[ $("$GCLOUD" run services describe "$name" --project="$PROJECT" --region="$REGION" --format=json | jq -r '.status.conditions[] | select(.type=="Ready") | .status') == True ]] || return 1
+  done
+}
+if ! apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" || ! healthy; then
+  echo 'Release deployment failed.' >&2
+  if [[ -f "$prior" ]]; then
+    old_service=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["service_image"])' "$prior")
+    old_runner=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["runner_image"])' "$prior")
+    echo 'Restoring last healthy release.' >&2
+    apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$old_service" -var="runner_image=$old_runner"
+    healthy
+  fi
+  exit 1
+fi
+python3 - "$revision" "$service_image" "$runner_image" <<'PY' > "$workspace/release.json"
+import json, sys
+print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:])),indent=2))
+PY
+"$GCLOUD" storage cp "$workspace/release.json" "$manifest" --project="$PROJECT"
+cat "$workspace/release.json"
+"$TF" -chdir=terraform/runtime output -json
