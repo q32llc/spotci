@@ -8,9 +8,6 @@ GCLOUD=${GCLOUD:-gcloud}
 TF=${TF:-terraform}
 STATE_BUCKET="${PROJECT}-spotci-tfstate"
 export TF_IN_AUTOMATION=1 TF_INPUT=0
-if [[ "$GCLOUD" == *gcloud-erik && -z "${GOOGLE_APPLICATION_CREDENTIALS:-}" ]]; then
-  export GOOGLE_APPLICATION_CREDENTIALS="$HOME/.config/gcloud-erik/application_default_credentials.json"
-fi
 printf 'Target project: %s\nRegion: %s\n' "$PROJECT" "$REGION"
 "$GCLOUD" projects describe "$PROJECT" --format='table(projectId,name,lifecycleState)'
 if [[ $("$GCLOUD" billing projects describe "$PROJECT" --format='value(billingEnabled)') != True ]]; then
