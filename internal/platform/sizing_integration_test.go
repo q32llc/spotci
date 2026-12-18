@@ -383,3 +383,43 @@ func TestC4ActualAssignmentShapeMismatchAndAggregateCap(t *testing.T) {
 		}
 	}
 }
+
+func TestC4NormalRetirementImmediatelyReservesNextQueuedJob(t *testing.T) {
+	f := newSizingFixture(t)
+	size := f.s.cfg.DefaultSize
+	first, next := f.job(801, "build"), f.job(802, "build")
+	f.observe(t, first, "queued", "", "")
+	reconcileOK(t, f.s)
+	claim := f.boot(t, size, first.ID, true)
+	f.observe(t, first, "in_progress", claim.RunnerName, "")
+	f.observe(t, next, "queued", "", "")
+	reconcileOK(t, f.s)
+	if f.groups[size].target != 1 {
+		t.Fatal("queued demand exceeded the current limit")
+	}
+	*f.now = f.now.Add(time.Minute)
+	f.observe(t, first, "completed", claim.RunnerName, "success")
+	event := contract.WorkerEvent{InstanceID: "1801", InstanceName: "worker-1801", Generation: 1, Kind: "exit"}
+	if out, err := f.s.Worker(context.Background(), event); err != nil || out.Action != "retire" {
+		t.Fatalf("worker exit: %+v %v", out, err)
+	}
+	reconcileOK(t, f.s)
+	if f.groups[size].target != 0 || len(f.groups[size].instances) != 0 {
+		t.Fatal("provider did not complete retirement before replacement")
+	}
+	// This is the first reconciliation confirming absence. It should both
+	// archive the previous worker and reserve the next job while holding the lease.
+	reconcileOK(t, f.s)
+	view, err := f.s.snapshot(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.groups[size].target != 1 || len(view.Workers) != 0 || len(view.Requests) != 1 ||
+		view.Requests[next.ID].IsZero() || view.RequestSizes[next.ID] != size {
+		t.Fatalf("replacement not reserved immediately: target=%d workers=%d requests=%v", f.groups[size].target, len(view.Workers), view.Requests)
+	}
+	reconcileOK(t, f.s)
+	if f.groups[size].target != 1 {
+		t.Fatal("duplicate reconciliation exceeded the current limit")
+	}
+}

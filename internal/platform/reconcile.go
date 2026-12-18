@@ -129,7 +129,8 @@ func (s *Server) reconcile(ctx context.Context) error {
 		return errors.New("pool exceeds configured hard capacity; investigate drift")
 	}
 	now := s.now()
-	changed := false
+	var retired []*worker
+	deferCapacity := false
 	for _, wr := range v.Workers {
 		if member(ob, wr.InstanceID, wr.Name) != nil {
 			if !wr.AbsentAt.IsZero() {
@@ -163,7 +164,11 @@ func (s *Server) reconcile(ctx context.Context) error {
 		if err := s.finishWorker(ctx, wr, now, "Worker absent from pool"); err != nil {
 			return err
 		}
-		changed = true
+		if wr.Phase == "retire" && wr.AbsentAt.IsZero() && wr.Assigned != 0 {
+			retired = append(retired, wr)
+		} else {
+			deferCapacity = true
+		}
 	}
 	if err := s.enrichWorkloadIdentities(ctx, v); err != nil {
 		return err
@@ -189,8 +194,38 @@ func (s *Server) reconcile(ctx context.Context) error {
 	if err := s.reconcileRecovery(ctx); err != nil {
 		return err
 	}
-	if changed {
+	if deferCapacity {
 		return nil
+	}
+	if len(retired) > 0 {
+		// A registered worker can exit before GitHub's assignment or terminal
+		// update arrives. Keep the existing reconciliation boundary unless
+		// each retired worker had an observed assignment that is now terminal.
+		for _, wr := range retired {
+			job, err := s.store.GetJob(ctx, wr.Assigned)
+			if err != nil {
+				return err
+			}
+			if job.Status != "completed" {
+				return nil
+			}
+		}
+		// Normal retirement has released the runner registration and durable
+		// reservation. Reobserve the provider before reserving its replacement.
+		// A stale or reappearing instance must not count as released capacity.
+		ob, err = s.provider.Observe(ctx)
+		if err != nil {
+			return err
+		}
+		if ob.Target > s.hardLimit() || len(ob.Instances) > s.hardLimit() {
+			return errors.New("pool exceeds configured hard capacity; investigate drift")
+		}
+		for _, wr := range retired {
+			if member(ob, wr.InstanceID, wr.Name) != nil {
+				return nil
+			}
+		}
+		now = s.now()
 	}
 	v, err = s.snapshot(ctx)
 	if err != nil {
