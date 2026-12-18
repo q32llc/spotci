@@ -51,7 +51,7 @@ python3 release.py install --bundle ./download \
 
 For the first project, Google Cloud may require OAuth consent setup through Cloud Console. Set `IAP_INITIAL_SETUP=1` if needed, complete Identity-Aware Proxy setup, then repeat the install without that setting. Use a new empty destination for each run. The console URL is printed with the deployment outputs.
 
-Run a workflow with `runs-on: [self-hosted, spotci]`; open the console to see the job timeline. Choose the executable under `bin/` that matches your operating system and architecture, and copy it to a location on your `PATH` named `spotci`. Set `SPOTCI_URL` to your console origin. See [job lookup and operator authentication](docs/job-lookup.md).
+Run a workflow with `runs-on: [self-hosted, spotci]`; open the console to see the job timeline. Choose the executable under `bin/` that matches your operating system and architecture, and copy it to a location on your `PATH` named `spotci`. Set `SPOTCI_URL` to your console origin. For delegated access, set `OPERATOR_MEMBER` to the primary operator and use `ADDITIONAL_OPERATOR_MEMBERS` and `ADDITIONAL_VIEWER_MEMBERS` as JSON arrays of explicit Google user members. For example, `ADDITIONAL_OPERATOR_MEMBERS='["user:operator@example.com"]'`. Each user signs in using their own identity, and operation audit entries record that identity. See [job lookup and operator authentication](docs/job-lookup.md).
 
 ## Upgrade and rollback
 
