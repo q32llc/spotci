@@ -20,8 +20,9 @@ type Pool struct {
 }
 
 type Config struct {
-	Pools          []Pool `json:"pools"`
-	AggregateLimit int    `json:"aggregate_limit"`
+	Pools          []Pool         `json:"pools"`
+	AggregateLimit int            `json:"aggregate_limit"`
+	LocationLimits map[string]int `json:"location_limits,omitempty"`
 }
 
 func (c Config) validate() error {
@@ -29,11 +30,18 @@ func (c Config) validate() error {
 		return errors.New("positive aggregate capacity and a pool are required")
 	}
 	ids := map[string]bool{}
+	locations := map[string]bool{}
 	for _, p := range c.Pools {
 		if p.ID == "" || p.Location == "" || p.Provider == "" || p.Size == "" || p.Limit < 1 || ids[p.ID] {
 			return errors.New("invalid or duplicate placement pool")
 		}
 		ids[p.ID] = true
+		locations[p.Location] = true
+	}
+	for location, limit := range c.LocationLimits {
+		if !locations[location] || limit < 1 || limit > c.AggregateLimit {
+			return errors.New("invalid location capacity limit")
+		}
 	}
 	return nil
 }
@@ -209,7 +217,7 @@ func (l *Ledger) occupancy(pool string) int {
 	return count
 }
 
-func (l *Ledger) orderedPools(config Config, job Job) []Pool {
+func orderedPools(config Config, job Job) []Pool {
 	result := []Pool{}
 	seen := map[string]bool{}
 	for _, location := range job.PreferredLocations {
@@ -252,46 +260,33 @@ func (l *Ledger) Reserve(config Config, key string, now time.Time) (Decision, er
 	if record.Status != Waiting {
 		return Decision{Rule: "terminal", Reason: "Only waiting jobs can be placed"}, nil
 	}
-	if l.occupancy("") >= config.AggregateLimit {
-		return Decision{Rule: "aggregate_limit", Reason: "Aggregate worker capacity is occupied"}, nil
+	occupancy := map[string]int{}
+	for _, lease := range l.Leases {
+		occupancy[lease.Request.Pool.ID]++
 	}
-	pools := l.orderedPools(config, record.Job)
-	blocked := []string{}
-	for i, pool := range pools {
-		if health, exists := l.Health[pool.ID]; exists && !health.Available {
-			blocked = append(blocked, pool.Location+" unavailable")
-			continue
-		}
-		if l.occupancy(pool.ID) >= pool.Limit {
-			blocked = append(blocked, pool.Location+" at capacity")
-			continue
-		}
-		if l.NextGeneration == ^uint64(0) {
-			return Decision{}, errors.New("placement generation exhausted")
-		}
-		l.NextGeneration++
-		request := Request{ID: fmt.Sprintf("%s/%d", key, l.NextGeneration), JobKey: key, Generation: l.NextGeneration, Pool: pool}
-		l.Leases[request.ID] = Lease{Request: request, Phase: Provisioning, ObservedAt: now.UTC()}
-		record.LeaseID = request.ID
-		rule, reason := "preferred_location", "Selected the first permitted location with available capacity"
-		if health, exists := l.Health[pool.ID]; exists && health.Recovered && i == 0 {
-			rule, reason = "preferred_location_recovered", "Preferred location recovered from capacity exhaustion"
-			health.Recovered = false
-			l.Health[pool.ID] = health
-		}
-		if i > 0 {
-			rule = "regional_failover"
-			reason = strings.Join(blocked, "; ")
-		}
-		record.Events = append(record.Events, Event{Kind: rule, At: now.UTC(), Location: pool.Location, Reason: reason, Generation: request.Generation})
-		l.Jobs[key] = record
-		return Decision{Rule: rule, Reason: reason, Request: &request}, nil
+	choice, err := Select(config, record.Job, occupancy, l.Health)
+	if err != nil {
+		return Decision{}, err
 	}
-	reason := "No capacity in permitted locations"
-	if len(blocked) > 0 {
-		reason = strings.Join(blocked, "; ")
+	if choice.Pool == nil {
+		return Decision{Rule: choice.Rule, Reason: choice.Reason}, nil
 	}
-	return Decision{Rule: "allowed_locations_unavailable", Reason: reason}, nil
+	pool := *choice.Pool
+	if l.NextGeneration == ^uint64(0) {
+		return Decision{}, errors.New("placement generation exhausted")
+	}
+	l.NextGeneration++
+	request := Request{ID: fmt.Sprintf("%s/%d", key, l.NextGeneration), JobKey: key, Generation: l.NextGeneration, Pool: pool}
+	l.Leases[request.ID] = Lease{Request: request, Phase: Provisioning, ObservedAt: now.UTC()}
+	record.LeaseID = request.ID
+	if choice.Rule == "preferred_location_recovered" {
+		health := l.Health[pool.ID]
+		health.Recovered = false
+		l.Health[pool.ID] = health
+	}
+	record.Events = append(record.Events, Event{Kind: choice.Rule, At: now.UTC(), Location: pool.Location, Reason: choice.Reason, Generation: request.Generation})
+	l.Jobs[key] = record
+	return Decision{Rule: choice.Rule, Reason: choice.Reason, Request: &request}, nil
 }
 
 func (l *Ledger) current(request Request) (Lease, JobRecord, bool) {
