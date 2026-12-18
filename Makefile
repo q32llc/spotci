@@ -39,3 +39,7 @@ demo-install: test-release
 	python3 scripts/demo-install.py
 demo-recovery:
 	./scripts/demo-recovery.sh
+
+.PHONY: stage-release
+stage-release:
+	./scripts/stage-release.sh
