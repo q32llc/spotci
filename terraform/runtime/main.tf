@@ -42,6 +42,8 @@ locals {
   controller_url   = "https://spotci-controller-${local.project_number}.${var.region}.run.app"
   console_url      = "https://spotci-console-${local.project_number}.${var.region}.run.app"
   mcp_origin       = "https://spotci-mcp-${local.project_number}.${var.region}.run.app"
+  additional_sizes = setsubtract(toset(["e2-highcpu-2", "e2-standard-2", "e2-standard-4", "e2-standard-8", "e2-standard-16"]), toset([var.machine_type]))
+  size_pools       = merge({ (var.machine_type) = "spotci-workers" }, { for size in local.additional_sizes : size => "spotci-workers-${size}" })
   console_audience = "/projects/${local.project_number}/locations/${var.region}/services/spotci-console"
   accounts         = { for role in ["webhook", "controller", "worker", "tasks", "console", "mcp"] : role => "spotci-${role}@${var.project}.iam.gserviceaccount.com" }
   common_env = {
@@ -59,6 +61,8 @@ locals {
     WORKER_SERVICE_ACCOUNT = local.accounts.worker
     API_SERVICE_ACCOUNT    = local.accounts.console
     MCP_SERVICE_ACCOUNT    = var.enable_remote_mcp ? local.accounts.mcp : ""
+    SPOTCI_DEFAULT_SIZE    = var.machine_type
+    SPOTCI_SIZE_POOLS      = jsonencode(local.size_pools)
     HISTORY_BUCKET         = "${var.project}-spotci-history"
   }
 }
@@ -293,6 +297,61 @@ resource "google_compute_region_instance_group_manager" "worker" {
   distribution_policy_zones = [var.zone]
   target_size               = 0
   version { instance_template = google_compute_instance_template.worker.self_link }
+  update_policy {
+    type                  = "OPPORTUNISTIC"
+    minimal_action        = "REPLACE"
+    max_surge_fixed       = 0
+    max_unavailable_fixed = 1
+  }
+  lifecycle { ignore_changes = [target_size] }
+}
+resource "google_compute_instance_template" "adaptive_worker" {
+  for_each     = local.additional_sizes
+  name_prefix  = "spotci-worker-${each.key}-"
+  machine_type = each.key
+  region       = var.region
+  disk {
+    source_image = var.runner_image
+    boot         = true
+    auto_delete  = true
+    disk_size_gb = 30
+    disk_type    = "pd-balanced"
+  }
+  network_interface {
+    subnetwork = "projects/${var.project}/regions/${var.region}/subnetworks/spotci-workers"
+    access_config {}
+  }
+  metadata = {
+    "spotci-controller-url"  = local.controller_url
+    "block-project-ssh-keys" = "true"
+  }
+  scheduling {
+    provisioning_model          = "SPOT"
+    preemptible                 = true
+    automatic_restart           = false
+    on_host_maintenance         = "TERMINATE"
+    instance_termination_action = "STOP"
+  }
+  service_account {
+    email  = local.accounts.worker
+    scopes = ["cloud-platform"]
+  }
+  shielded_instance_config {
+    enable_secure_boot          = true
+    enable_vtpm                 = true
+    enable_integrity_monitoring = true
+  }
+  lifecycle { create_before_destroy = true }
+  labels = { spotci = "worker" }
+}
+resource "google_compute_region_instance_group_manager" "adaptive_worker" {
+  for_each                  = local.additional_sizes
+  name                      = local.size_pools[each.key]
+  base_instance_name        = "spotci-worker-${each.key}"
+  region                    = var.region
+  distribution_policy_zones = [var.zone]
+  target_size               = 0
+  version { instance_template = google_compute_instance_template.adaptive_worker[each.key].self_link }
   update_policy {
     type                  = "OPPORTUNISTIC"
     minimal_action        = "REPLACE"

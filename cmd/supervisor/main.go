@@ -40,6 +40,8 @@ type supervisor struct {
 	instanceName  string
 	journal       string
 	launch        func(context.Context, string) error
+	metricsSource func() (metricSnapshot, error)
+	metrics       *contract.WorkerMetrics
 }
 
 func (s *supervisor) metadata(ctx context.Context, path string) (string, error) {
@@ -90,10 +92,14 @@ func (s *supervisor) event(ctx context.Context, kind string) (contract.WorkerRes
 	if err != nil {
 		return out, err
 	}
-	body, err := json.Marshal(contract.WorkerEvent{
+	workerEvent := contract.WorkerEvent{
 		InstanceID: s.instanceID, InstanceName: s.instanceName,
 		Generation: generation, Kind: kind,
-	})
+	}
+	if kind == "heartbeat" || kind == "exit" {
+		workerEvent.Metrics = s.metrics
+	}
+	body, err := json.Marshal(workerEvent)
 	if err != nil {
 		return out, err
 	}
@@ -226,6 +232,23 @@ func (s *supervisor) run(ctx context.Context) error {
 }
 
 func (s *supervisor) execute(ctx context.Context, jit string) error {
+	var first metricSnapshot
+	var measuring bool
+	if s.metricsSource != nil {
+		var err error
+		first, err = s.metricsSource()
+		measuring = err == nil
+	}
+	sample := func(complete bool) {
+		if measuring {
+			last, err := s.metricsSource()
+			if err == nil {
+				s.metrics = observation(first, last, complete)
+			} else if s.metrics != nil {
+				s.metrics.Complete = false
+			}
+		}
+	}
 	runnerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -235,8 +258,10 @@ func (s *supervisor) execute(ctx context.Context, jit string) error {
 	for {
 		select {
 		case err := <-done:
+			sample(ctx.Err() == nil)
 			return err
 		case <-ticker.C:
+			sample(false)
 			response, err := s.event(ctx, "heartbeat")
 			if err != nil {
 				log.Printf("worker heartbeat: %v", err)
@@ -245,11 +270,13 @@ func (s *supervisor) execute(ctx context.Context, jit string) error {
 			if response.Action == "retire" {
 				cancel()
 				<-done
+				sample(false)
 				return errors.New("controller retired worker")
 			}
 		case <-ctx.Done():
 			cancel()
 			<-done
+			sample(false)
 			return ctx.Err()
 		}
 	}
@@ -293,10 +320,11 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	s := supervisor{
-		client:       &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		metadataBase: metadataURL,
-		journal:      "/var/lib/spotci-supervisor/claim-attempted",
-		launch:       launchRunner,
+		client:        &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		metadataBase:  metadataURL,
+		journal:       "/var/lib/spotci-supervisor/claim-attempted",
+		launch:        launchRunner,
+		metricsSource: readCPUMemory,
 	}
 	for {
 		if err := s.identify(ctx); err == nil {
