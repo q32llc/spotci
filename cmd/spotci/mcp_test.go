@@ -16,7 +16,7 @@ func TestJSONAndMCPJobLookup(t *testing.T) {
 	prior := http.DefaultTransport
 	defer func() { http.DefaultTransport = prior }()
 	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Path != "/v1/jobs/12" || r.Header.Get("Authorization") != "Bearer test" {
+		if (r.URL.Path != "/v1/jobs/12" && r.URL.Path != "/v1/jobs/12/explain") || r.Header.Get("Authorization") != "Bearer test" {
 			t.Errorf("unexpected request %s", r.URL.Path)
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"id":12,"name":"smoke","status":"completed","conclusion":"success"}`))}, nil

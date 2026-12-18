@@ -49,7 +49,7 @@ resource "google_project_iam_member" "deployer" {
   member  = "serviceAccount:${google_service_account.deployer.email}"
 }
 resource "google_service_account_iam_member" "runtime" {
-  for_each           = toset(["webhook", "controller", "worker", "tasks", "console", "build", "image-builder"])
+  for_each           = toset(["webhook", "controller", "worker", "tasks", "console", "mcp", "build", "image-builder"])
   service_account_id = "projects/${var.project}/serviceAccounts/spotci-${each.key}@${var.project}.iam.gserviceaccount.com"
   role               = "roles/iam.serviceAccountUser"
   member             = "serviceAccount:${google_service_account.deployer.email}"

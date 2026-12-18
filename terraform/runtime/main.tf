@@ -24,6 +24,10 @@ variable "enable_iap" {
   type    = bool
   default = true
 }
+variable "enable_remote_mcp" {
+  type    = bool
+  default = false
+}
 variable "machine_type" {
   type    = string
   default = "e2-standard-2"
@@ -36,8 +40,10 @@ data "google_project" "target" { project_id = var.project }
 locals {
   project_number   = data.google_project.target.number
   controller_url   = "https://spotci-controller-${local.project_number}.${var.region}.run.app"
+  console_url      = "https://spotci-console-${local.project_number}.${var.region}.run.app"
+  mcp_origin       = "https://spotci-mcp-${local.project_number}.${var.region}.run.app"
   console_audience = "/projects/${local.project_number}/locations/${var.region}/services/spotci-console"
-  accounts         = { for role in ["webhook", "controller", "worker", "tasks", "console"] : role => "spotci-${role}@${var.project}.iam.gserviceaccount.com" }
+  accounts         = { for role in ["webhook", "controller", "worker", "tasks", "console", "mcp"] : role => "spotci-${role}@${var.project}.iam.gserviceaccount.com" }
   common_env = {
     PROJECT_ID             = var.project
     REGION                 = var.region
@@ -52,6 +58,7 @@ locals {
     TASK_SERVICE_ACCOUNT   = local.accounts.tasks
     WORKER_SERVICE_ACCOUNT = local.accounts.worker
     API_SERVICE_ACCOUNT    = local.accounts.console
+    MCP_SERVICE_ACCOUNT    = var.enable_remote_mcp ? local.accounts.mcp : ""
     HISTORY_BUCKET         = "${var.project}-spotci-history"
   }
 }
@@ -104,7 +111,7 @@ resource "google_cloud_run_v2_service_iam_member" "webhook" {
   member   = "allUsers"
 }
 resource "google_cloud_run_v2_service_iam_member" "controller" {
-  for_each = toset(["worker", "tasks", "console"])
+  for_each = toset(concat(["worker", "tasks", "console"], var.enable_remote_mcp ? ["mcp"] : []))
   location = var.region
   name     = google_cloud_run_v2_service.controller["controller"].name
   role     = "roles/run.invoker"
@@ -134,6 +141,14 @@ resource "google_cloud_run_v2_service" "console" {
         name  = "PROJECT_ID"
         value = var.project
       }
+      env {
+        name  = "CONSOLE_URL"
+        value = local.console_url
+      }
+      env {
+        name  = "MCP_URL"
+        value = var.enable_remote_mcp ? "${local.mcp_origin}/mcp" : ""
+      }
       startup_probe {
         http_get { path = "/health" }
         period_seconds    = 5
@@ -141,6 +156,68 @@ resource "google_cloud_run_v2_service" "console" {
       }
     }
   }
+}
+resource "google_cloud_run_v2_service" "mcp" {
+  count               = var.enable_remote_mcp ? 1 : 0
+  name                = "spotci-mcp"
+  location            = var.region
+  ingress             = "INGRESS_TRAFFIC_ALL"
+  deletion_protection = false
+  template {
+    service_account = local.accounts.mcp
+    scaling { max_instance_count = 2 }
+    containers {
+      image   = var.service_image
+      command = ["/mcp"]
+      dynamic "env" {
+        for_each = {
+          PROJECT_ID               = var.project
+          CONTROLLER_URL           = local.controller_url
+          CONSOLE_URL              = local.console_url
+          MCP_ORIGIN               = local.mcp_origin
+          MCP_ALLOWED_EMAIL        = trimprefix(var.viewer_member, "user:")
+          GOOGLE_OAUTH_CLIENT_FILE = "/secrets/mcp/client.json"
+        }
+        content {
+          name  = env.key
+          value = env.value
+        }
+      }
+      volume_mounts {
+        name       = "oauth-client"
+        mount_path = "/secrets/mcp"
+      }
+      startup_probe {
+        http_get { path = "/health" }
+        period_seconds    = 5
+        failure_threshold = 12
+      }
+    }
+    volumes {
+      name = "oauth-client"
+      secret {
+        secret = "spotci-mcp-google-oauth-client"
+        items {
+          version = "latest"
+          path    = "client.json"
+        }
+      }
+    }
+  }
+  lifecycle {
+    precondition {
+      condition     = startswith(var.viewer_member, "user:")
+      error_message = "Remote MCP requires an explicitly configured Google user account."
+    }
+  }
+}
+
+resource "google_cloud_run_v2_service_iam_member" "mcp_public" {
+  count    = var.enable_remote_mcp ? 1 : 0
+  location = var.region
+  name     = google_cloud_run_v2_service.mcp[0].name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
 }
 resource "google_cloud_run_v2_service_iam_member" "console_iap" {
   count    = var.enable_iap ? 1 : 0
@@ -227,3 +304,4 @@ resource "google_compute_region_instance_group_manager" "worker" {
 output "webhook_url" { value = "${google_cloud_run_v2_service.controller["webhook"].uri}/webhooks/github" }
 output "controller_url" { value = local.controller_url }
 output "console_url" { value = google_cloud_run_v2_service.console.uri }
+output "mcp_url" { value = var.enable_remote_mcp ? "${local.mcp_origin}/mcp" : null }

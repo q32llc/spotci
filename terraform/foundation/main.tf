@@ -20,7 +20,7 @@ provider "google" {
 data "google_project" "target" { project_id = var.project }
 
 resource "google_service_account" "runtime" {
-  for_each     = toset(["webhook", "controller", "worker", "tasks", "console", "build", "image-builder"])
+  for_each     = toset(["webhook", "controller", "worker", "tasks", "console", "mcp", "build", "image-builder"])
   account_id   = "spotci-${each.key}"
   display_name = "SpotCI ${each.key}"
 }
@@ -87,6 +87,23 @@ resource "google_firestore_database" "state" {
   type                    = "DATASTORE_MODE"
   delete_protection_state = "DELETE_PROTECTION_ENABLED"
 }
+resource "google_firestore_database" "mcp_auth" {
+  project                 = var.project
+  name                    = "spotci-mcp-auth"
+  location_id             = var.region
+  type                    = "DATASTORE_MODE"
+  delete_protection_state = "DELETE_PROTECTION_ENABLED"
+}
+
+resource "google_project_iam_member" "mcp_auth" {
+  project = var.project
+  role    = "roles/datastore.user"
+  member  = "serviceAccount:${google_service_account.runtime["mcp"].email}"
+  condition {
+    title      = "SpotCIMCPAuthorizationOnly"
+    expression = "resource.name == 'projects/${var.project}/databases/${google_firestore_database.mcp_auth.name}'"
+  }
+}
 resource "google_storage_bucket" "history" {
   name                        = "${var.project}-spotci-history"
   location                    = var.region
@@ -124,7 +141,7 @@ resource "google_storage_bucket_iam_member" "controller_history" {
 }
 
 resource "google_secret_manager_secret" "app" {
-  for_each  = toset(["github-app-key", "github-webhook-secret"])
+  for_each  = toset(["github-app-key", "github-webhook-secret", "mcp-google-oauth-client"])
   secret_id = "spotci-${each.key}"
   replication {
     auto {}
@@ -132,8 +149,9 @@ resource "google_secret_manager_secret" "app" {
 }
 resource "google_secret_manager_secret_iam_member" "app" {
   for_each = {
-    github-app-key        = "controller"
-    github-webhook-secret = "webhook"
+    github-app-key          = "controller"
+    github-webhook-secret   = "webhook"
+    mcp-google-oauth-client = "mcp"
   }
   secret_id = google_secret_manager_secret.app[each.key].id
   role      = "roles/secretmanager.secretAccessor"

@@ -22,12 +22,12 @@ import (
 )
 
 type Config struct {
-	Mode, Project, Region, Pool, Org, Repository, AppID, PrivateKeyFile, WebhookSecretFile, ControllerURL, Queue, TaskSA, WorkerSA, APISA string
-	InstallationID, RunnerGroupID                                                                                                         int64
+	Mode, Project, Region, Pool, Org, Repository, AppID, PrivateKeyFile, WebhookSecretFile, ControllerURL, Queue, TaskSA, WorkerSA, APISA, MCPSA string
+	InstallationID, RunnerGroupID                                                                                                                int64
 }
 
 func ConfigFromEnv() (Config, error) {
-	c := Config{Mode: os.Getenv("MODE"), Project: os.Getenv("PROJECT_ID"), Region: os.Getenv("REGION"), Pool: os.Getenv("POOL_NAME"), Org: os.Getenv("GITHUB_ORG"), Repository: os.Getenv("GITHUB_REPOSITORY"), AppID: os.Getenv("GITHUB_APP_ID"), PrivateKeyFile: os.Getenv("GITHUB_PRIVATE_KEY_FILE"), WebhookSecretFile: os.Getenv("GITHUB_WEBHOOK_SECRET_FILE"), ControllerURL: strings.TrimRight(os.Getenv("CONTROLLER_URL"), "/"), Queue: os.Getenv("TASK_QUEUE"), TaskSA: os.Getenv("TASK_SERVICE_ACCOUNT"), WorkerSA: os.Getenv("WORKER_SERVICE_ACCOUNT"), APISA: os.Getenv("API_SERVICE_ACCOUNT")}
+	c := Config{Mode: os.Getenv("MODE"), Project: os.Getenv("PROJECT_ID"), Region: os.Getenv("REGION"), Pool: os.Getenv("POOL_NAME"), Org: os.Getenv("GITHUB_ORG"), Repository: os.Getenv("GITHUB_REPOSITORY"), AppID: os.Getenv("GITHUB_APP_ID"), PrivateKeyFile: os.Getenv("GITHUB_PRIVATE_KEY_FILE"), WebhookSecretFile: os.Getenv("GITHUB_WEBHOOK_SECRET_FILE"), ControllerURL: strings.TrimRight(os.Getenv("CONTROLLER_URL"), "/"), Queue: os.Getenv("TASK_QUEUE"), TaskSA: os.Getenv("TASK_SERVICE_ACCOUNT"), WorkerSA: os.Getenv("WORKER_SERVICE_ACCOUNT"), APISA: os.Getenv("API_SERVICE_ACCOUNT"), MCPSA: os.Getenv("MCP_SERVICE_ACCOUNT")}
 	c.InstallationID, _ = strconv.ParseInt(os.Getenv("GITHUB_INSTALLATION_ID"), 10, 64)
 	c.RunnerGroupID, _ = strconv.ParseInt(os.Getenv("GITHUB_RUNNER_GROUP_ID"), 10, 64)
 	if c.Mode != "controller" && c.Mode != "webhook" {
@@ -117,22 +117,34 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("POST "+contract.ReconcilePath, s.reconcileHTTP)
 		mux.HandleFunc("POST "+contract.WorkerPath, s.workerHTTP)
 		mux.HandleFunc("GET "+contract.JobsPath+"{id}", s.jobHTTP)
+		mux.HandleFunc("GET "+contract.FleetPath, s.readHandler(s.fleetHTTP))
+		mux.HandleFunc("GET /v1/doctor", s.readHandler(s.fleetHTTP))
+		mux.HandleFunc("GET "+contract.JobListPath, s.readHandler(s.jobsHTTP))
+		mux.HandleFunc("GET "+contract.JobsPath+"{id}/explain", s.readHandler(s.explainHTTP))
+		mux.HandleFunc("GET "+contract.RunnersPath, s.readHandler(s.runnersHTTP))
+		mux.HandleFunc("GET "+contract.RunnersPath+"/{id}", s.readHandler(s.runnersHTTP))
+		mux.HandleFunc("GET "+contract.PoolsPath, s.readHandler(s.poolsHTTP))
+		mux.HandleFunc("GET "+contract.PoolsPath+"/{id}", s.readHandler(s.poolsHTTP))
 	}
 	return mux
 }
-func (s *Server) authorize(r *http.Request, sa string) (identity, error) {
+func (s *Server) authorize(r *http.Request, allowed ...string) (identity, error) {
 	token := r.Header.Get("X-SpotCI-Identity")
 	if token == "" {
 		token = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	}
-	if token == "" || sa == "" {
+	if token == "" {
 		return identity{}, errors.New("missing identity")
 	}
 	id, err := s.verify(r.Context(), token, s.cfg.ControllerURL)
-	if err != nil || id.Email != sa {
-		return identity{}, errors.New("identity denied")
+	if err == nil && id.Email != "" {
+		for _, sa := range allowed {
+			if id.Email == sa {
+				return id, nil
+			}
+		}
 	}
-	return id, nil
+	return identity{}, errors.New("identity denied")
 }
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -180,7 +192,7 @@ func (s *Server) workerHTTP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, result)
 }
 func (s *Server) jobHTTP(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.authorize(r, s.cfg.APISA); err != nil {
+	if err := s.authorizeRead(r); err != nil {
 		fail(w, 403, "identity denied")
 		return
 	}
@@ -205,6 +217,7 @@ type githubJob struct {
 	ID          int64     `json:"id"`
 	RunID       int64     `json:"run_id"`
 	Attempt     int       `json:"run_attempt"`
+	HeadBranch  string    `json:"head_branch"`
 	HeadSHA     string    `json:"head_sha"`
 	Name        string    `json:"name"`
 	Status      string    `json:"status"`
@@ -219,7 +232,7 @@ type githubJob struct {
 }
 
 func (j githubJob) contract(installation int64, repository string) contract.Job {
-	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
+	job := contract.Job{ID: j.ID, InstallationID: installation, Repository: repository, RunID: j.RunID, Attempt: j.Attempt, SHA: j.HeadSHA, Ref: j.HeadBranch, Name: j.Name, Status: j.Status, Conclusion: j.Conclusion, GitHubURL: j.HTMLURL, RunnerID: j.RunnerID, RunnerName: j.RunnerName}
 	// Preserve GitHub's lifecycle timestamps across the webhook and API paths.
 	// A completed job can supply execution evidence even if its in-progress
 	// delivery was missed. A skipped or unassigned job does not establish a run.
@@ -386,6 +399,8 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 	facts := githubStageFacts(in, at, source)
 	return s.store.Update(ctx, func(st *state, j jobs) error {
 		in := in
+		observed := at.UTC()
+		in.ObservedAt = &observed
 		old, err := j.Get(in.ID)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
@@ -394,6 +409,9 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			return errors.New("job identity changed")
 		}
 		if old.ID != 0 {
+			if old.ObservedAt != nil && old.ObservedAt.After(observed) {
+				in.ObservedAt = old.ObservedAt
+			}
 			// Out-of-order observations can contribute missing lifecycle evidence
 			// and runner identity, without reviving terminal demand or changing
 			// a known conclusion or assignment.
@@ -416,6 +434,9 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			in.Events = old.Events
 			in.InstanceID = old.InstanceID
 			in.Generation = old.Generation
+			if in.Ref == "" {
+				in.Ref = old.Ref
+			}
 			if in.SHA == "" {
 				in.SHA = old.SHA
 			}

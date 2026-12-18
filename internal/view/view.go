@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
 	"net/http"
 	"net/url"
@@ -24,18 +25,40 @@ type Loader func(context.Context, int64) (contract.Job, error)
 type Authorizer func(*http.Request) (string, error)
 
 type page struct {
-	Account string
-	Project string
-	Job     *contract.Job
-	Error   string
+	Account     string
+	Project     string
+	Job         *contract.Job
+	Error       string
+	Summary     map[string]any
+	Explanation map[string]any
+	Connect     bool
+	Origin      string
+	MCPURL      string
+	History     map[string]any
+	Filters     url.Values
+	NextPage    string
 }
 
+type Reader func(context.Context, string, url.Values) (map[string]any, error)
+
 func New(load Loader, auth Authorizer, project string) http.Handler {
+	return NewOperations(load, nil, auth, project, "")
+}
+
+func NewOperations(load Loader, read Reader, auth Authorizer, project, origin string, mcpURLs ...string) http.Handler {
+	remoteURL := ""
+	if len(mcpURLs) > 0 {
+		remoteURL = mcpURLs[0]
+	}
 	tmpl := template.Must(template.New("job.html").Funcs(template.FuncMap{
 		"status":  status,
 		"state":   state,
 		"label":   label,
 		"elapsed": elapsed,
+		"stale": func(raw any) bool {
+			t, err := time.Parse(time.RFC3339Nano, fmt.Sprint(raw))
+			return err != nil || time.Since(t) > 30*time.Second
+		},
 		"stamp": func(t time.Time) string {
 			if t.IsZero() {
 				return "Unknown time"
@@ -61,7 +84,16 @@ func New(load Loader, auth Authorizer, project string) http.Handler {
 			http.Error(w, "Google identity required", http.StatusUnauthorized)
 			return
 		}
-		render(w, page{Account: account, Project: project}, http.StatusOK)
+		p := page{Account: account, Project: project, Origin: origin}
+		if read != nil {
+			p.Summary, err = read(r.Context(), "/v1/fleet", nil)
+			if err != nil {
+				p.Error = "Fleet observations are temporarily unavailable. Try again."
+				render(w, p, http.StatusBadGateway)
+				return
+			}
+		}
+		render(w, p, http.StatusOK)
 	})
 	jobID := func(r *http.Request) (int64, error) { return strconv.ParseInt(r.PathValue("id"), 10, 64) }
 	loadJob := func(r *http.Request) (contract.Job, string, int, string) {
@@ -76,6 +108,9 @@ func New(load Loader, auth Authorizer, project string) http.Handler {
 		job, err := load(r.Context(), id)
 		if err != nil {
 			var apiErr *jobclient.HTTPError
+			if errors.As(err, &apiErr) && (apiErr.Status == 401 || apiErr.Status == 403) {
+				return contract.Job{}, account, apiErr.Status, "Access denied."
+			}
 			if errors.As(err, &apiErr) && apiErr.Status == http.StatusNotFound {
 				return contract.Job{}, account, http.StatusNotFound, "This job has not been observed in this installation."
 			}
@@ -100,6 +135,9 @@ func New(load Loader, auth Authorizer, project string) http.Handler {
 		p := page{Account: account, Project: project, Error: message}
 		if code == http.StatusOK {
 			p.Job = &job
+			if read != nil {
+				p.Explanation, _ = read(r.Context(), "/v1/jobs/"+strconv.FormatInt(job.ID, 10)+"/explain", nil)
+			}
 		}
 		render(w, p, code)
 	})
@@ -113,11 +151,90 @@ func New(load Loader, auth Authorizer, project string) http.Handler {
 		}
 		json.NewEncoder(w).Encode(job)
 	})
+	if read != nil {
+		identity := func(r *http.Request, account string) (map[string]any, error) {
+			fleet, err := read(r.Context(), "/v1/fleet", nil)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]any{"account": account, "project": project, "installation_id": fleet["installation_id"], "role": "viewer", "scopes": []string{"spotci.read"}, "server_version": "0.2.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
+		}
+		mux.HandleFunc("GET /connect", func(w http.ResponseWriter, r *http.Request) {
+			account, err := auth(r)
+			if err != nil {
+				http.Error(w, "Google identity required", 401)
+				return
+			}
+			target := origin
+			if target == "" {
+				target = "https://" + r.Host
+			}
+			render(w, page{Account: account, Project: project, Connect: true, Origin: target, MCPURL: remoteURL}, 200)
+		})
+		mux.HandleFunc("GET /history", func(w http.ResponseWriter, r *http.Request) {
+			account, err := auth(r)
+			if err != nil {
+				http.Error(w, "Google identity required", 401)
+				return
+			}
+			history, err := read(r.Context(), "/v1/jobs", r.URL.Query())
+			p := page{Account: account, Project: project, History: history, Filters: r.URL.Query()}
+			if cursor, ok := history["next_cursor"].(string); ok && cursor != "" {
+				next := r.URL.Query()
+				next.Set("cursor", cursor)
+				p.NextPage = "/history?" + next.Encode()
+			}
+			if err != nil {
+				p.Error = "Job history is temporarily unavailable."
+				render(w, p, 502)
+				return
+			}
+			render(w, p, 200)
+		})
+		for _, pattern := range []string{"/v1/fleet", "/v1/jobs", "/v1/jobs/{id}/explain", "/v1/runners", "/v1/runners/{id}", "/v1/pools", "/v1/pools/{id}", "/v1/whoami", "/v1/doctor"} {
+			mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, r *http.Request) {
+				account, err := auth(r)
+				if err != nil {
+					http.Error(w, "Google identity required", 401)
+					return
+				}
+				var data map[string]any
+				if r.URL.Path == "/v1/whoami" || r.URL.Path == "/v1/doctor" {
+					data, err = identity(r, account)
+				} else {
+					data, err = read(r.Context(), r.URL.Path, r.URL.Query())
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if err != nil {
+					var httpErr *jobclient.HTTPError
+					code := 502
+					if errors.As(err, &httpErr) {
+						code = httpErr.Status
+					}
+					w.WriteHeader(code)
+					json.NewEncoder(w).Encode(map[string]string{"error": "Operations API unavailable"})
+					return
+				}
+				json.NewEncoder(w).Encode(data)
+			})
+		}
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+		if expected := r.Header.Get("X-SpotCI-Expected-Account"); expected != "" && strings.HasPrefix(r.URL.Path, "/v1/") {
+			account, err := auth(r)
+			if err != nil {
+				http.Error(w, "Google identity required", 401)
+				return
+			}
+			if !strings.EqualFold(account, expected) {
+				http.Error(w, fmt.Sprintf("Authenticated account %s differs from selected account %s", account, expected), 409)
+				return
+			}
+		}
 		mux.ServeHTTP(w, r)
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -71,5 +72,28 @@ func TestJobLoadFailureVisible(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequest("GET", "/jobs/9", nil))
 	if rec.Code != 502 || !strings.Contains(rec.Body.String(), "temporarily unavailable") || strings.Contains(rec.Body.String(), "internal secret") {
 		t.Fatalf("unexpected error page %s", rec.Body.String())
+	}
+}
+
+func TestOverviewAndOperations(t *testing.T) {
+	auth := func(*http.Request) (string, error) { return "operator@example.com", nil }
+	read := func(_ context.Context, path string, _ url.Values) (map[string]any, error) {
+		if path != "/v1/fleet" {
+			return nil, errors.New("unavailable")
+		}
+		var fleet map[string]any
+		err := json.Unmarshal([]byte(`{"observed_at":"2025-01-01T00:00:00Z","project":"project","installation_id":123,"health":"healthy","running":1,"queued":1,"oldest_waiting":{"id":42,"wait_seconds":7},"recent":[{"id":42,"name":"Build","repository":"acme/repo","status":"queued"}],"attention":[{"job":{"id":42},"message":"Pool at limit"}]}`), &fleet)
+		return fleet, err
+	}
+	handler := NewOperations(nil, read, auth, "project", "https://spotci.example", "https://mcp.spotci.example/mcp")
+	for path, expected := range map[string]string{"/": "Pool at limit", "/connect": "https://mcp.spotci.example/mcp", "/v1/whoami": "operator@example.com"} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), expected) {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		if path == "/" && !strings.Contains(rec.Body.String(), "Stale observation") {
+			t.Fatal("stale observation is missing")
+		}
 	}
 }

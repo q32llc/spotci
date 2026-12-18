@@ -31,6 +31,7 @@ type worker struct {
 
 type state struct {
 	Active      map[int64]bool
+	ObservedAt  time.Time
 	Worker      *worker
 	Candidate   int64
 	RequestedAt time.Time
@@ -48,6 +49,10 @@ type jobs interface {
 type Store interface {
 	Update(context.Context, func(*state, jobs) error) error
 	GetJob(context.Context, int64) (contract.Job, error)
+	ReadPool(context.Context) (poolView, error)
+	ListJobs(context.Context, jobFilter, int, int64) ([]contract.Job, error)
+	ReadWorker(context.Context, string) (worker, error)
+	ListWorkers(context.Context, int, string) ([]worker, error)
 }
 
 type record struct {
@@ -55,8 +60,10 @@ type record struct {
 }
 
 type Datastore struct {
-	client *datastore.Client
-	pool   string
+	client      *datastore.Client
+	pool        string
+	migrationMu sync.Mutex
+	migrated    bool
 }
 
 func NewDatastore(ctx context.Context, project, pool string) (*Datastore, error) {
@@ -114,7 +121,7 @@ func (j *transactionJobs) GetWorker(name string) (worker, error) {
 	return wr, err
 }
 func (j *transactionJobs) PutWorker(wr worker) error {
-	j.workers[wr.RunnerName] = wr
+	j.workers[runnerID(&wr)] = wr
 	return nil
 }
 
@@ -138,6 +145,9 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 			return err
 		}
 		for id, job := range j.pending {
+			if err = s.indexJob(tx, job); err != nil {
+				return err
+			}
 			data, err := json.Marshal(job)
 			if err != nil {
 				return err
@@ -209,7 +219,7 @@ func (j memoryJobs) GetWorker(name string) (worker, error) {
 	}
 	return wr, nil
 }
-func (j memoryJobs) PutWorker(wr worker) error { j.Workers[wr.RunnerName] = wr; return nil }
+func (j memoryJobs) PutWorker(wr worker) error { j.Workers[runnerID(&wr)] = wr; return nil }
 func (s *MemoryStore) Update(_ context.Context, fn func(*state, jobs) error) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

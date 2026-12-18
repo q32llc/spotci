@@ -19,10 +19,11 @@ import (
 type TokenSource func(context.Context) (string, error)
 
 type Client struct {
-	base       string
-	token      TokenSource
-	http       *http.Client
-	controller bool
+	base            string
+	token           TokenSource
+	http            *http.Client
+	controller      bool
+	expectedAccount string
 }
 
 type HTTPError struct{ Status int }
@@ -31,6 +32,8 @@ func (e *HTTPError) Error() string {
 	switch e.Status {
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return "access denied; check Google identity and IAP programmatic access"
+	case http.StatusConflict:
+		return "authenticated identity conflicts with selected account; select the matching profile or account"
 	case http.StatusNotFound:
 		return "job not found"
 	default:
@@ -66,38 +69,15 @@ func NewController(base string, token TokenSource) (*Client, error) {
 	return c, nil
 }
 
+func (c *Client) ExpectAccount(account string) { c.expectedAccount = account }
+
 func (c *Client) Get(ctx context.Context, id int64) (contract.Job, error) {
 	var job contract.Job
 	if id <= 0 {
 		return job, errors.New("job ID must be positive")
 	}
-	token, err := c.token(ctx)
-	if err != nil {
+	if err := c.read(ctx, contract.JobsPath+strconv.FormatInt(id, 10), nil, &job); err != nil {
 		return job, err
-	}
-	if token == "" {
-		return job, errors.New("Google identity token is empty")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+contract.JobsPath+strconv.FormatInt(id, 10), nil)
-	if err != nil {
-		return job, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-	// The controller needs the original signature if Cloud Run IAM strips it.
-	if c.controller {
-		req.Header.Set("X-SpotCI-Identity", token)
-	}
-	res, err := c.http.Do(req)
-	if err != nil {
-		return job, fmt.Errorf("job API unavailable: %w", err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return job, &HTTPError{Status: res.StatusCode}
-	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&job); err != nil {
-		return job, errors.New("invalid job API response")
 	}
 	if job.ID != id {
 		return contract.Job{}, errors.New("job API returned a different job")
@@ -107,4 +87,56 @@ func (c *Client) Get(ctx context.Context, id int64) (contract.Job, error) {
 
 func (c *Client) Link(id int64) string {
 	return c.base + "/jobs/" + strconv.FormatInt(id, 10)
+}
+
+// Read performs a bounded read against the versioned operations API.
+func (c *Client) Read(ctx context.Context, path string, query url.Values) (map[string]any, error) {
+	var result map[string]any
+	if err := c.read(ctx, path, query, &result); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (c *Client) read(ctx context.Context, path string, query url.Values, result any) error {
+	if !strings.HasPrefix(path, "/v1/") || strings.Contains(path, "..") || strings.ContainsAny(path, "?#") {
+		return errors.New("invalid operations path")
+	}
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
+	token, err := c.token(ctx)
+	if err != nil {
+		return err
+	}
+	if token == "" {
+		return errors.New("Google identity token is empty")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	if c.expectedAccount != "" {
+		req.Header.Set("X-SpotCI-Expected-Account", c.expectedAccount)
+	}
+	// The controller needs the original signature if Cloud Run IAM strips it.
+	if c.controller {
+		req.Header.Set("X-SpotCI-Identity", token)
+	}
+	res, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("job API unavailable: %w", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return &HTTPError{Status: res.StatusCode}
+	}
+	decoder := json.NewDecoder(io.LimitReader(res.Body, 4<<20))
+	decoder.UseNumber()
+	if err := decoder.Decode(result); err != nil {
+		return errors.New("invalid job API response")
+	}
+	return nil
 }

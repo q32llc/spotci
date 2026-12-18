@@ -58,6 +58,15 @@ if [[ ${BUILD_ONLY:-0} != 1 ]]; then
   for secret in spotci-github-app-key spotci-github-webhook-secret; do
     [[ $("$GCLOUD" secrets versions list "$secret" --project="$PROJECT" --filter='state=ENABLED' --format='value(name)' --limit=1) ]] || { echo "Add an enabled version to Secret Manager secret $secret" >&2; exit 1; }
   done
+  remote_mcp=false
+  if [[ ${ENABLE_REMOTE_MCP:-auto} != 0 ]]; then
+    oauth_version=$("$GCLOUD" secrets versions list spotci-mcp-google-oauth-client --project="$PROJECT" --filter='state=ENABLED' --format='value(name)' --limit=1 2>/dev/null || true)
+    if [[ -n "$oauth_version" ]]; then
+      remote_mcp=true
+    elif [[ ${ENABLE_REMOTE_MCP:-auto} == 1 ]]; then
+      echo 'Configure the Google Web OAuth client for remote MCP in spotci-mcp-google-oauth-client first.' >&2; exit 1
+    fi
+  fi
 fi
 revision=$(git rev-parse --verify "${REVISION:-HEAD}^{commit}")
 # Build only a committed revision, with no untracked local config in the context.
@@ -101,7 +110,7 @@ setup_tf terraform/runtime runtime
 runtime_args=(-var="project=$PROJECT" -var="region=$REGION" -var="zone=$ZONE" -var="github_org=$GITHUB_ORG" -var="github_repository=$GITHUB_REPOSITORY" -var="github_app_id=$GITHUB_APP_ID" -var="github_installation_id=$GITHUB_INSTALLATION_ID" -var="github_runner_group_id=$GITHUB_RUNNER_GROUP_ID" -var="viewer_member=$VIEWER_MEMBER")
 if [[ ${IAP_INITIAL_SETUP:-0} == 1 ]]; then
   # The service stays IAM-private and its application denies requests without IAP.
-  apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var='enable_iap=false'
+  apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var='enable_iap=false' -var="enable_remote_mcp=$remote_mcp"
   "$TF" -chdir=terraform/runtime output -json
   echo 'Initial private console created. Enable IAP in Cloud Console and rerun bootstrap with IAP_INITIAL_SETUP unset.' >&2
   exit 1
@@ -110,24 +119,27 @@ manifest="gs://$STATE_BUCKET/releases/healthy.json"
 prior="$workspace/prior.json"
 "$GCLOUD" storage cp "$manifest" "$prior" --project="$PROJECT" >/dev/null 2>&1 || rm -f "$prior"
 healthy() {
-  for name in spotci-controller spotci-webhook spotci-console; do
+  local services=(spotci-controller spotci-webhook spotci-console)
+  [[ "$1" != true ]] || services+=(spotci-mcp)
+  for name in "${services[@]}"; do
     [[ $("$GCLOUD" run services describe "$name" --project="$PROJECT" --region="$REGION" --format=json | jq -r '.status.conditions[] | select(.type=="Ready") | .status') == True ]] || return 1
   done
 }
-if ! apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" || ! healthy; then
+if ! apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$service_image" -var="runner_image=$runner_image" -var="enable_remote_mcp=$remote_mcp" || ! healthy "$remote_mcp"; then
   echo 'Release deployment failed.' >&2
   if [[ -f "$prior" ]]; then
     old_service=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["service_image"])' "$prior")
     old_runner=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["runner_image"])' "$prior")
     echo 'Restoring last healthy release.' >&2
-    apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$old_service" -var="runner_image=$old_runner"
-    healthy
+    old_mcp=$(jq -r '.remote_mcp // false' "$prior")
+    apply_tf terraform/runtime "${runtime_args[@]}" -var="service_image=$old_service" -var="runner_image=$old_runner" -var="enable_remote_mcp=$old_mcp"
+    healthy "$old_mcp"
   fi
   exit 1
 fi
-python3 - "$revision" "$service_image" "$runner_image" <<'PY' > "$workspace/release.json"
+python3 - "$revision" "$service_image" "$runner_image" "$remote_mcp" <<'PY' > "$workspace/release.json"
 import json, sys
-print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:])),indent=2))
+print(json.dumps(dict(zip(('revision','service_image','runner_image'),sys.argv[1:4]),remote_mcp=sys.argv[4]=='true'),indent=2))
 PY
 "$GCLOUD" storage cp "$workspace/release.json" "$manifest" --project="$PROJECT"
 cat "$workspace/release.json"

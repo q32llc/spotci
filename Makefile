@@ -1,4 +1,4 @@
-.PHONY: test build bootstrap demo-job demo-selfhost
+.PHONY: test build bootstrap demo-job demo-selfhost demo-queue
 
 test:
 	go test -race ./...
@@ -8,6 +8,7 @@ build:
 	go build -o bin/controller ./cmd/controller
 	go build -o bin/supervisor ./cmd/supervisor
 	go build -o bin/console ./cmd/console
+	go build -o bin/mcp ./cmd/mcp
 	go build -o bin/spotci ./cmd/spotci
 
 bootstrap:
@@ -18,3 +19,6 @@ demo-job:
 
 demo-selfhost:
 	./scripts/demo-selfhost.sh
+
+demo-queue:
+	./scripts/demo-queue.sh

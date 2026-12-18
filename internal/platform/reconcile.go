@@ -15,13 +15,14 @@ type poolView struct {
 	Worker      *worker
 	Candidate   int64
 	RequestedAt time.Time
+	ObservedAt  time.Time
 	Active      []contract.Job
 }
 
 func (s *Server) snapshot(ctx context.Context) (poolView, error) {
 	var view poolView
 	err := s.store.Update(ctx, func(st *state, j jobs) error {
-		view = poolView{Worker: st.Worker, Candidate: st.Candidate, RequestedAt: st.RequestedAt}
+		view = poolView{Worker: st.Worker, Candidate: st.Candidate, RequestedAt: st.RequestedAt, ObservedAt: st.ObservedAt}
 		for id := range st.Active {
 			job, err := j.Get(id)
 			if err != nil {
@@ -52,7 +53,12 @@ func member(ob Observation, id, name string) *Instance {
 	return nil
 }
 func (s *Server) Reconcile(ctx context.Context) error {
-	return withLease(ctx, s.store, randomOwner(), s.now(), s.reconcile)
+	return withLease(ctx, s.store, randomOwner(), s.now(), func(ctx context.Context) error {
+		if err := s.reconcile(ctx); err != nil {
+			return err
+		}
+		return s.store.Update(ctx, func(st *state, _ jobs) error { st.ObservedAt = s.now(); return nil })
+	})
 }
 func (s *Server) reconcile(ctx context.Context) error {
 	view, err := s.snapshot(ctx)
@@ -181,12 +187,9 @@ func (s *Server) finishWorker(ctx context.Context, wr *worker, now time.Time, de
 		if err := recordWorkerEvent(st.Worker, j, "retired", now, "controller", detail); err != nil {
 			return err
 		}
-		if st.Worker.RunnerName != "" {
-			// Keep the non-secret worker history after retirement so a delayed
-			// GitHub assignment can still correlate the job with its real VM.
-			if err := j.PutWorker(*st.Worker); err != nil {
-				return err
-			}
+		// Keep non-secret history for delayed GitHub assignment and diagnosis.
+		if err := j.PutWorker(*st.Worker); err != nil {
+			return err
 		}
 		st.Worker = nil
 		st.Candidate = 0

@@ -51,7 +51,7 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	srv := &http.Server{Addr: ":" + port, Handler: view.New(api.Get, auth, os.Getenv("PROJECT_ID")), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{Addr: ":" + port, Handler: view.NewOperations(api.Get, api.Read, auth, os.Getenv("PROJECT_ID"), os.Getenv("CONSOLE_URL"), os.Getenv("MCP_URL")), ReadHeaderTimeout: 5 * time.Second}
 	log.Printf("SpotCI console listening on port %s", port)
 	log.Fatal(srv.ListenAndServe())
 }

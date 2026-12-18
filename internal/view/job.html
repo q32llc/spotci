@@ -11,16 +11,23 @@
 <body>
 <header class="nav"><div class="shell bar">
 <a class="brand" href="/"><img src="/assets/spotci.png" alt="" width="44" height="44">SpotCI</a>
-<div class="identity">{{if .Project}}<span>{{.Project}}</span>{{end}}{{if .Account}}<small>{{.Account}}</small>{{end}}</div>
+<a class="button secondary" href="/connect">Connect agent</a><div class="identity">{{if .Project}}<span>{{.Project}}</span>{{end}}{{if .Account}}<small>{{.Account}}</small>{{end}}</div>
 </div></header>
 <main class="shell">
 {{if .Job}}
-<div class="trail"><a href="/">Jobs</a> <span aria-hidden="true">/</span> {{.Job.Repository}}</div>
+<div class="trail"><a href="/">Overview</a> <span aria-hidden="true">/</span> {{.Job.Repository}}</div>
 <section class="job">
 <div class="title">{{if .Job.Name}}<h1>{{.Job.Name}}</h1>{{else}}<h1>Job {{.Job.ID}}</h1>{{end}}
 <span class="status {{state .Job}}"><span class="dot" aria-hidden="true"></span>{{status .Job}}</span></div>
 <p class="meta">{{.Job.Repository}} · Run {{.Job.RunID}} · Attempt {{.Job.Attempt}}</p>
 {{if .Job.GitHubURL}}<a class="button secondary" href="{{.Job.GitHubURL}}">Open in GitHub ↗</a>{{end}}
+</section>
+<section class="card" id="explanation">
+<h2>What's happening</h2>
+{{if .Explanation}}<p><strong>{{.Explanation.message}}</strong></p><p>{{.Explanation.next_step}}</p>
+<p><a href="/v1/pools/{{.Explanation.pool.id}}">Pool {{.Explanation.pool.id}}</a> · Limit {{.Explanation.pool.limit}} · Observed {{.Explanation.observed_at}}{{if stale .Explanation.observed_at}} · ⚠ Stale{{end}}</p>
+{{range .Explanation.missing}}<p class="notice">{{.}}</p>{{end}}
+{{else}}<p class="muted">Explanation unavailable.</p>{{end}}
 </section>
 <section class="card">
 <h2>Timeline</h2>
@@ -43,6 +50,49 @@
 <dt>Worker generation</dt><dd>{{if .Job.Generation}}{{.Job.Generation}}{{else}}Not observed{{end}}</dd>
 </dl>
 </details>
+{{else if .Connect}}
+<h1>Connect agent</h1>
+<section class="card connect">
+{{if .MCPURL}}<h2>Remote client</h2><p>Connect using Google sign-in.</p>
+<pre id="remote-config">{"mcpServers":{"spotci":{"type":"streamable-http","url":"{{.MCPURL}}"}}}</pre>
+<button type="button" data-copy="remote-config">Copy configuration</button>
+{{else}}<h2>Remote client</h2><p>Remote access requires OAuth configuration by your installation administrator.</p>{{end}}
+<h2>Local client</h2><p>Use your selected gcloud identity.</p>
+<pre id="local-config">spotci mcp serve --stdio --url {{.Origin}} --account {{.Account}}</pre>
+<button type="button" data-copy="local-config">Copy command</button>
+<p><button id="connection-test" type="button">Test connection</button></p><pre id="connection-result" role="status" hidden></pre>
+<p>Try asking “Why is my oldest job waiting?”</p>
+</section>
+{{else if .History}}
+<h1>Job history</h1>
+<section class="card">
+<form method="get" action="/history" class="filters">
+<label>Repository <input name="repository" value="{{.Filters.Get "repository"}}" placeholder="owner/repo"></label>
+<label>Status <select name="status"><option value="">All</option><option value="queued" {{if eq (.Filters.Get "status") "queued"}}selected{{end}}>Queued</option><option value="in_progress" {{if eq (.Filters.Get "status") "in_progress"}}selected{{end}}>Running</option><option value="completed" {{if eq (.Filters.Get "status") "completed"}}selected{{end}}>Completed</option></select></label>
+<button type="submit">Filter</button></form>
+{{range .History.jobs}}<a class="job-row" href="/jobs/{{.id}}"><span><strong>{{.name}}</strong><small>{{.repository}}{{if .ref}} · {{.ref}}{{end}}</small></span><span>{{label .status}}</span></a>{{else}}<p>No matching jobs.</p>{{end}}
+{{if .NextPage}}<a href="{{.NextPage}}">Next page →</a>{{end}}
+</section>
+{{else if .Summary}}
+<div class="title"><h1>Overview</h1></div>
+<div id="overview">
+<p class="muted" id="observation">{{if stale .Summary.observed_at}}⚠ Stale observation{{else}}Health · {{.Summary.health}}{{end}} · Observed {{.Summary.observed_at}} · Installation {{.Summary.installation_id}}</p>
+<section class="metrics card">
+<div><small>Running</small><strong>{{.Summary.running}}</strong></div>
+<div><small>Queued</small><strong>{{.Summary.queued}}</strong></div>
+<div><small>Oldest wait</small><strong>{{if .Summary.oldest_waiting}}{{if eq .Summary.oldest_waiting.wait_seconds nil}}Unknown{{else}}{{.Summary.oldest_waiting.wait_seconds}}s{{end}}{{else}}—{{end}}</strong></div>
+</section>
+{{if .Summary.oldest_waiting}}
+<section class="card"><h2>Needs attention</h2>
+{{range .Summary.attention}}<p>{{.message}} <a href="/jobs/{{.job.id}}">View job →</a></p>{{end}}
+<a href="/jobs/{{.Summary.oldest_waiting.id}}">Open oldest waiting job →</a>
+</section>
+{{end}}
+<section class="card"><div class="title"><h2>Recent jobs</h2><a href="/history">View history</a></div>
+{{range .Summary.recent}}<a class="job-row" href="/jobs/{{.id}}"><span><strong>{{.name}}</strong><small>{{.repository}}{{if .ref}} · {{.ref}}{{end}}</small></span><span>{{label .status}} {{if .conclusion}}· {{label .conclusion}}{{end}}</span></a>
+{{else}}<p>Your first job will appear here. Add <code>runs-on: [self-hosted, spotci]</code> to your workflow.</p>{{end}}
+</section></div>
+<div class="refresh"><p id="freshness" role="status" aria-live="polite">Observations loaded.</p><button type="button" id="refresh">Refresh overview</button></div>
 {{else}}
 <section class="card empty">
 <h1>Look up a job</h1>

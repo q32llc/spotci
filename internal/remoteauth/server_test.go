@@ -1,0 +1,143 @@
+package remoteauth
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type memoryStore struct {
+	mu     sync.Mutex
+	values memoryTxn
+}
+type memoryTxn map[string]record
+
+func (m memoryTxn) Get(key string) (record, error) {
+	r, ok := m[key]
+	if !ok {
+		return record{}, errMissing
+	}
+	return r, nil
+}
+func (m memoryTxn) Put(key string, r record) error { m[key] = r; return nil }
+func (m memoryTxn) Delete(key string) error        { delete(m, key); return nil }
+func (s *memoryStore) Update(_ context.Context, fn func(transaction) error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := memoryTxn{}
+	for k, v := range s.values {
+		cp[k] = v
+	}
+	if err := fn(cp); err != nil {
+		return err
+	}
+	s.values = cp
+	return nil
+}
+
+func TestRemoteTokenLifecycle(t *testing.T) {
+	store := &memoryStore{values: memoryTxn{}}
+	server, err := New(Config{Origin: "https://ci.example.org", Project: "sample", GoogleClientID: "example", GoogleClientSecret: "client-secret", AllowedEmail: "operator@example.org"}, store, func(w http.ResponseWriter, _ *http.Request, id Identity) { jsonResponse(w, 200, id) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := server.Handler()
+	call := func(method, path string, values url.Values, bearer string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "https://ci.example.org"+path, strings.NewReader(values.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	unauth := call("GET", "/mcp", nil, "")
+	if unauth.Code != 401 || !strings.Contains(unauth.Header().Get("WWW-Authenticate"), "oauth-protected-resource") {
+		t.Fatalf("missing discovery challenge: %d", unauth.Code)
+	}
+	verifier := strings.Repeat("a", 43)
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	code := record{Kind: "code", ClientID: "client", Redirect: "http://127.0.0.1:1234/callback", Challenge: challenge, Email: "operator@example.org", Subject: "subject", Resource: server.resource(), Scope: Scope, Expires: time.Now().Add(time.Minute)}
+	_ = store.Update(context.Background(), func(tx transaction) error { return tx.Put("code:code", code) })
+	values := url.Values{"grant_type": {"authorization_code"}, "code": {"code"}, "client_id": {"client"}, "redirect_uri": {code.Redirect}, "code_verifier": {"bad"}, "resource": {server.resource()}}
+	if w := call("POST", "/oauth/token", values, ""); w.Code != 400 {
+		t.Fatalf("accepted wrong PKCE verifier: %d", w.Code)
+	}
+	values.Set("code_verifier", verifier)
+	values.Set("resource", "https://other.example.org/mcp")
+	if w := call("POST", "/oauth/token", values, ""); w.Code != 400 {
+		t.Fatalf("accepted wrong resource: %d", w.Code)
+	}
+	values.Set("resource", server.resource())
+	w := call("POST", "/oauth/token", values, "")
+	if w.Code != 200 {
+		t.Fatalf("token issue failed: %d %s", w.Code, w.Body.String())
+	}
+	var tokens map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &tokens)
+	access := tokens["access_token"].(string)
+	refresh := tokens["refresh_token"].(string)
+	if w = call("POST", "/oauth/token", values, ""); w.Code != 400 {
+		t.Fatal("authorization code replay accepted")
+	}
+	if w = call("POST", "/mcp", nil, access); w.Code != 200 {
+		t.Fatal("valid token denied")
+	}
+	server.config.AllowedEmail = "other@example.org"
+	if w = call("POST", "/mcp", nil, access); w.Code != 401 {
+		t.Fatal("removed account retains access")
+	}
+	server.config.AllowedEmail = "operator@example.org"
+	refreshValues := url.Values{"grant_type": {"refresh_token"}, "client_id": {"client"}, "refresh_token": {refresh}, "resource": {server.resource()}}
+	w = call("POST", "/oauth/token", refreshValues, "")
+	if w.Code != 200 {
+		t.Fatalf("refresh failed: %d", w.Code)
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &tokens)
+	nextAccess := tokens["access_token"].(string)
+	if w = call("POST", "/oauth/token", refreshValues, ""); w.Code != 400 {
+		t.Fatal("refresh replay accepted")
+	}
+	if w = call("POST", "/mcp", nil, nextAccess); w.Code != 401 {
+		t.Fatal("replayed refresh family retains access")
+	}
+	// Verify a separate grant's explicit revocation also invalidates its access.
+	_ = store.Update(context.Background(), func(tx transaction) error { return tx.Put("code:second", code) })
+	values.Set("code", "second")
+	w = call("POST", "/oauth/token", values, "")
+	if w.Code != 200 {
+		t.Fatal("second grant failed")
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &tokens)
+	nextAccess = tokens["access_token"].(string)
+	if w = call("POST", "/oauth/revoke", url.Values{"token": {tokens["refresh_token"].(string)}, "client_id": {"client"}}, ""); w.Code != 200 {
+		t.Fatal("revocation failed")
+	}
+	if w = call("POST", "/mcp", nil, nextAccess); w.Code != 401 {
+		t.Fatal("revoked grant retains access")
+	}
+}
+
+func TestRedirectValidation(t *testing.T) {
+	for _, invalid := range []string{"http://example.org/callback", "https://x@example.org/callback", "https://example.org/callback#fragment", "javascript:alert(1)"} {
+		if validRedirect(invalid) {
+			t.Errorf("accepted invalid redirect %q", invalid)
+		}
+	}
+	for _, valid := range []string{"https://example.org/callback", "http://127.0.0.1:8080/callback", "http://[::1]:8080/callback"} {
+		if !validRedirect(valid) {
+			t.Errorf("rejected valid redirect %q", valid)
+		}
+	}
+}
