@@ -229,15 +229,27 @@ func (s *Server) commitOperation(ctx context.Context, actor string, req contract
 	if !req.Confirm || req.IntentID == "" || len(req.IntentID) > 128 || req.IdempotencyKey == "" || len(req.IdempotencyKey) > 128 {
 		return out, errInvalid
 	}
-	err := withLease(ctx, s.store, randomOwner(), s.now(), func(ctx context.Context) error {
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(actor+"\x00"+req.IdempotencyKey)))
+	// A committed intent is immutable with respect to its actor and retry key.
+	// Reading its current result does not need the pool reconciliation lease.
+	var persisted operationRecord
+	if err := s.store.GetMeta(ctx, operationKind, req.IntentID, &persisted); err != nil {
+		return out, err
+	}
+	if persisted.Operation.Actor != actor || persisted.Operation.Project != s.cfg.Project || persisted.Operation.InstallationID != s.cfg.InstallationID {
+		return out, errDenied
+	}
+	if persisted.CommitKey != "" {
+		if persisted.CommitKey != key {
+			return out, errConflict
+		}
+		return persisted.Operation, nil
+	}
+	apply := func(ctx context.Context) error {
 		var rec operationRecord
 		if err := s.store.GetMeta(ctx, operationKind, req.IntentID, &rec); err != nil {
 			return err
 		}
-		if rec.Operation.Actor != actor || rec.Operation.Project != s.cfg.Project || rec.Operation.InstallationID != s.cfg.InstallationID {
-			return errDenied
-		}
-		key := fmt.Sprintf("%x", sha256.Sum256([]byte(actor+"\x00"+req.IdempotencyKey)))
 		if rec.CommitKey != "" {
 			if rec.CommitKey != key {
 				return errConflict
@@ -338,7 +350,26 @@ func (s *Server) commitOperation(ctx context.Context, actor string, req contract
 			newCommit = true
 			return saveOperation(j, rec)
 		})
-	})
+	}
+	// Reconciliation briefly owns the lease during provider calls. Retry only
+	// contention; the preview fingerprint is checked again before mutation.
+	var err error
+	for attempt := 0; attempt < 8; attempt++ {
+		err = withLease(ctx, s.store, randomOwner(), s.now(), apply)
+		if !errors.Is(err, errBusy) {
+			break
+		}
+		if attempt == 7 {
+			break
+		}
+		timer := time.NewTimer(time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return out, ctx.Err()
+		case <-timer.C:
+		}
+	}
 	if err == nil && newCommit && s.dispatcher != nil {
 		if dispatchErr := s.dispatcher.Dispatch(ctx); dispatchErr != nil {
 			slog.Warn("operation persisted; reconciliation dispatch failed", "error", dispatchErr)
