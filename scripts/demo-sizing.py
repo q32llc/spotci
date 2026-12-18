@@ -15,7 +15,7 @@ binary = env['DEMO_SPOTCI']
 batch = env['DEMO_REQUEST']
 result = {'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
           'reproduce': 'make demo-sizing', 'replay': True, 'live': False}
-required = ('PROJECT', 'ZONE', 'GITHUB_REPOSITORY', 'SPOTCI_URL', 'SPOTCI_MCP_URL', 'SPOTCI_MCP_WRITE_TOKEN_FILE', 'SPOTCI_SIZING_MIGS')
+required = ('PROJECT', 'REGION', 'GITHUB_REPOSITORY', 'SPOTCI_URL', 'SPOTCI_MCP_URL', 'SPOTCI_MCP_WRITE_TOKEN_FILE', 'SPOTCI_SIZING_MIGS')
 missing = [name for name in required if not env.get(name)]
 if missing:
     result['blocked'] = 'Missing sandbox configuration: ' + ', '.join(missing)
@@ -23,7 +23,7 @@ if missing:
     print(result['blocked'])
     raise SystemExit(1)
 
-repo, project, zone = env['GITHUB_REPOSITORY'], env['PROJECT'], env['ZONE']
+repo, project, region = env['GITHUB_REPOSITORY'], env['PROJECT'], env['REGION']
 workflow = env.get('SPOTCI_SIZING_WORKFLOW', 'sizing-demo.yml')
 ref = env.get('SPOTCI_SIZING_REF', 'main')
 migs = json.loads(env['SPOTCI_SIZING_MIGS'])
@@ -111,7 +111,7 @@ def pool():
 def groups_idle():
     for group in migs:
         rows = json.loads(command(env['GCLOUD'], 'compute', 'instance-groups', 'managed', 'list-instances',
-                                  group, '--zone', zone, '--project', project, '--format=json'))
+                                  group, '--region', region, '--project', project, '--format=json'))
         if rows:
             return False
     return True
