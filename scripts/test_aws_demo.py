@@ -1,7 +1,10 @@
 import importlib.util
 import json
+import sys
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -175,6 +178,54 @@ class DemoTests(unittest.TestCase):
         self.assertEqual([result["github_job"]["run_id"] for result in terminal_calls[-1]], [11, 12, 13])
         self.assertTrue(all(result["github_job"]["run_id"] == result["timeline"]["run_id"]
                             for result in terminal_calls[-1]))
+
+
+    def test_rollout_only_requires_existing_and_signed_upgrade(self):
+        required = ["demo-aws.py", "--config", "config.json", "--destination", "state",
+                    "--artifacts", "/tmp/demo", "--cli", "spotci", "--rollout-only"]
+        with patch.object(sys, "argv", required), patch("sys.stderr"):
+            with self.assertRaises(SystemExit):
+                demo.parse_args()
+        arguments = required + ["--existing", "--upgrade-config", "upgrade.json"]
+        for field in demo.RELEASE_FIELDS:
+            arguments.extend(["--" + field, field + "-value"])
+        with patch.object(sys, "argv", arguments):
+            args = demo.parse_args()
+            self.assertTrue(args.rollout_only)
+        for conflict in ("--queue", "--smoke-only", "--resume-install"):
+            with patch.object(sys, "argv", arguments + [conflict]), patch("sys.stderr"):
+                with self.assertRaises(SystemExit):
+                    demo.parse_args()
+
+    def test_rollout_only_runs_rollout_and_cleanup_with_no_recovery_claim(self):
+        instance = demo.Demo.__new__(demo.Demo)
+        instance.args = SimpleNamespace(cli=Path("spotci"), existing=True, rollout_only=True,
+                                        upgrade_config=Path("upgrade.json"), smoke_only=False,
+                                        queue=False, resume_install=False)
+        instance.config = {}
+        instance.env = {}
+        instance.created = False
+        instance.started = time.monotonic()
+        instance.verify_release = Mock(return_value=Path("verified-cli"))
+        instance.release_arguments = Mock(return_value={})
+        instance.outputs = Mock(return_value={})
+        instance.ensure_identity = Mock()
+        instance.smoke = Mock()
+        instance.interrupt = Mock()
+        instance.rollout = Mock()
+        instance.cleanup = Mock()
+        instance.save = Mock()
+        with patch.object(demo, "Installation"):
+            instance.execute()
+        instance.smoke.assert_not_called()
+        instance.interrupt.assert_not_called()
+        instance.rollout.assert_called_once_with(Path("verified-cli"))
+        instance.cleanup.assert_called_once_with(Path("verified-cli"))
+        coverage = next(call.kwargs for call in instance.save.call_args_list if "verified_recovery" in call.kwargs)
+        self.assertFalse(coverage["verified_recovery"])
+        self.assertFalse(coverage["verified_smoke"])
+        self.assertTrue(coverage["verified_upgrade_rollback"])
+        self.assertTrue(coverage["verified_controller_cold_restart"])
 
 
     def test_job_not_visible_yet_is_pollable(self):

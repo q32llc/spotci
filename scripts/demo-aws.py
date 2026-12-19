@@ -27,6 +27,7 @@ def parse_args():
     parser.add_argument("--artifacts", required=True, type=Path, help="Private evidence directory outside the repo")
     parser.add_argument("--existing", action="store_true", help="Verify an already deployed idle installation")
     parser.add_argument("--smoke-only", action="store_true", help="Run a partial smoke test without interruption")
+    parser.add_argument("--rollout-only", action="store_true", help="Verify signed upgrade and rollback on an existing installation")
     parser.add_argument("--queue", action="store_true", help="Exercise a two-worker hard cap, waiting job and targeted drain")
     parser.add_argument("--resume-install", action="store_true", help="Resume a deliberately interrupted partial installation and verify resource identity")
     parser.add_argument("--cli", type=Path, help="Matching CLI executable for existing installation")
@@ -39,6 +40,10 @@ def parse_args():
     for field in RELEASE_FIELDS:
         parser.add_argument("--" + field)
     args = parser.parse_args()
+    if args.rollout_only and (not args.existing or not args.upgrade_config):
+        parser.error("--rollout-only requires --existing and --upgrade-config")
+    if args.rollout_only and (args.smoke_only or args.queue or args.resume_install):
+        parser.error("--rollout-only cannot be combined with smoke-only, queue or resume-install")
     if args.existing and not args.cli:
         parser.error("--existing requires the matching --cli executable")
     if not args.existing and not args.retention:
@@ -76,7 +81,7 @@ class Demo:
         self.runners = set()
         self.evidence = {"request": self.request, "revision": command("git", "-C", str(ROOT), "rev-parse", "HEAD"),
                          "scope": "existing-installation" if args.existing else "fresh-installation",
-                         "smoke_only": args.smoke_only}
+                         "smoke_only": args.smoke_only, "rollout_only": args.rollout_only}
         self.started = time.monotonic()
         self.installation = None
         self.created = False
@@ -393,15 +398,17 @@ class Demo:
                 self.webhook_change = configure_webhook(self.config, self.installation.outputs,
                                                         self.args.github_key_file, self.args.webhook_secret_file)
                 self.save(webhook=self.webhook_change)
-            self.smoke()
-            if not self.args.smoke_only:
-                if self.args.queue:
-                    self.queue_scenario = QueueScenario(self)
-                    self.queue_scenario.run()
-                self.interrupt()
-                if self.args.upgrade_config:
-                    self.rollout(baseline)
-            self.save(verified_smoke=True, verified_recovery=not self.args.smoke_only,
+            if not self.args.rollout_only:
+                self.smoke()
+                if not self.args.smoke_only:
+                    if self.args.queue:
+                        self.queue_scenario = QueueScenario(self)
+                        self.queue_scenario.run()
+                    self.interrupt()
+            if self.args.upgrade_config:
+                self.rollout(baseline)
+            self.save(verified_smoke=not self.args.rollout_only,
+                      verified_recovery=not (self.args.smoke_only or self.args.rollout_only),
                       verified_capped_queue=self.args.queue,
                       verified_installer_resume=self.args.resume_install,
                       verified_upgrade_rollback=bool(self.args.upgrade_config),
