@@ -54,7 +54,8 @@ def package_aws(args):
         shutil.copytree(source / 'terraform/aws', payload / 'terraform/aws',
                         ignore=shutil.ignore_patterns('.terraform', '*.tfstate*', '*.tfplan'))
         (payload / 'scripts').mkdir()
-        for name in ('release.py', 'aws_release.py', 'aws_install.py', 'register-github-app.py'):
+        for name in ('release.py', 'aws_release.py', 'aws_install.py', 'register-github-app.py',
+                     'aws_cost_usage.py', 'aws_cost_metrics.py', 'aws_cost_workers.py'):
             shutil.copy2(source / 'scripts' / name, payload / 'scripts' / name)
         (payload / 'image/aws').mkdir(parents=True)
         for name in ('build.py', 'verify.py', 'README.md', 'resources.py', 'journal.py', 'builder-startup.sh'):
@@ -64,6 +65,7 @@ def package_aws(args):
         shutil.copy2(source / 'docs/aws-install.md', payload / 'docs/aws-install.md')
         shutil.copytree(source / 'docs/agent', payload / 'docs/agent')
         shutil.copy2(source / 'docs/job-lookup.md', payload / 'docs/job-lookup.md')
+        shutil.copy2(source / 'docs/costs.md', payload / 'docs/costs.md')
         (payload / 'bin').mkdir()
         for os_name, architecture in (('linux', 'amd64'), ('linux', 'arm64'), ('darwin', 'amd64'), ('darwin', 'arm64')):
             env = dict(os.environ, CGO_ENABLED='0', GOOS=os_name, GOARCH=architecture)

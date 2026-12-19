@@ -19,25 +19,28 @@ at zero and scales with admitted GitHub demand.
   accessible only to your user. They are written directly to Secrets Manager.
   The worker instance role has permission to invoke only the authenticated worker API.
 
-To register a new GitHub App from the source checkout, use the included
-interactive helper:
+To register a new GitHub App, first reserve the controller endpoint in your
+selected AWS account and region. Use the intended pool name in both tags.
+
+```sh
+aws apigatewayv2 create-api --region us-east-1 --name spotci-controller \
+  --protocol-type HTTP --tags 'spotci:managed=true,spotci:pool=spotci'
+```
+
+Record the returned `ApiId` as `existing_controller_api_id` in the installation
+configuration. GitHub requires an HTTPS webhook URL when registering the App.
+Use the returned `ApiEndpoint` plus `/webhooks/github` with the helper:
 
 ```sh
 python scripts/register-github-app.py --provider aws --org acme \
+  --webhook-url https://API_ID.execute-api.us-east-1.amazonaws.com/webhooks/github \
   --secret-dir ./github-app --result ./github-app/app.json
 ```
 
-Complete the browser flow, restrict the installation to the intended private
-repository, and use the App ID from the result in your installation config.
-Obtain the installation and runner group IDs from GitHub. Store the generated
-key and webhook secret in the protected directory, and configure the real
-webhook URL after AWS installation. If GitHub requires a real URL during
-registration, reserve an empty HTTP API Gateway named `POOL-controller`
-in the selected AWS account and region. Tag it `spotci:managed=true` and
-`spotci:pool=POOL`, and set `existing_controller_api_id` to its ID in the
-installation JSON. Use its HTTPS origin and the `/webhooks/github` path for GitHub
-registration. The installer checks the reserved API and adopts it into
-the installation's Terraform state.
+Complete the browser flow, restrict the App to the intended private repository,
+and record its App ID, installation ID and GitHub runner group ID. The installer
+checks the reserved API and adopts it into Terraform. Keep the private key and
+webhook secret protected until installation imports them into Secrets Manager.
 
 Create an installation JSON configuration such as:
 
@@ -120,6 +123,23 @@ SPOTCI_URL=https://CONTROLLER_ENDPOINT spotci doctor --provider aws \
 
 For remote MCP, use the gateway's `/mcp` endpoint and sign in to the configured
 Cognito operator account. To access the console, open the gateway URL.
+
+## Diagnostics and cost reporting
+
+Export a scoped job archive without relying on a running console. Specify the
+AWS account, state table, repository, installation ID, pool, job ID and time
+window. The caller needs read access to the selected DynamoDB records.
+
+```sh
+spotci diagnostics collect --provider aws --source dynamodb \
+  --aws-profile my-profile --aws-region us-east-1 --aws-table spotci-state \
+  --project 123456789012 --installation-id 67890 --repository acme/private-repo \
+  --pool spotci --job 123456 --since 2026-01-01T00:00:00Z \
+  --until 2026-01-02T00:00:00Z --output diagnostics.zip
+spotci diagnostics inspect --archive diagnostics.zip
+```
+
+See [total cost reporting](costs.md) for the AWS usage collector and cost worksheet.
 
 ## Upgrade, rollback and remove
 

@@ -12,10 +12,12 @@ SPEC.loader.exec_module(registration)
 
 
 class RegistrationTests(unittest.TestCase):
-    def test_private_aws_manifest_without_callback_endpoint(self):
-        manifest = registration.make_manifest("CI", "http://127.0.0.1:1234", None, False)
+    def test_private_aws_manifest_requires_real_webhook(self):
+        with self.assertRaises(ValueError):
+            registration.make_manifest("CI", "http://127.0.0.1:1234", None, False)
+        manifest = registration.make_manifest("CI", "http://127.0.0.1:1234", "https://example.invalid/webhooks/github", False)
         self.assertFalse(manifest["public"])
-        self.assertEqual(manifest["hook_attributes"], {"active": False})
+        self.assertEqual(manifest["hook_attributes"], {"active": True, "url": "https://example.invalid/webhooks/github"})
         self.assertEqual(manifest["default_events"], ["workflow_job"])
         self.assertEqual(manifest["default_permissions"], {
             "actions": "write",

@@ -70,9 +70,9 @@ def make_manifest(name, origin, webhook_url, relay):
     if relay:
         manifest["default_permissions"] = {"actions": "write"}
     else:
-        hook = {"active": bool(webhook_url)}
-        if webhook_url:
-            hook["url"] = webhook_url
+        if not webhook_url:
+            raise ValueError("A real HTTPS webhook URL is required")
+        hook = {"active": True, "url": webhook_url}
         manifest.update({
             "hook_attributes": hook,
             "default_permissions": {
@@ -135,6 +135,8 @@ def main():
     if args.webhook_url and (urlsplit(args.webhook_url).scheme != "https" or not urlsplit(args.webhook_url).netloc):
         parser.error("Webhook URL must be HTTPS")
     if args.provider == "aws":
+        if not args.webhook_url:
+            parser.error("--webhook-url is required for AWS registration; reserve the controller HTTP API first")
         direct = bool(args.aws_key_secret_arn or args.aws_webhook_secret_arn)
         if bool(args.secret_dir) == direct:
             parser.error("Select --secret-dir or both AWS secret ARN flags")

@@ -51,3 +51,69 @@ For AWS or another provider, define approved execution shapes in `SPOTCI_WORKER_
 Supply verified total hourly worker costs with `SPOTCI_SIZE_PRICES`. Each map entry is a rate with `unit: "worker-hour"`, regional effective USD price including allocated disk and network-address cost, a source and date. Unknown rates disable cost-based downsizing and prewarming for those shapes. Existing GCP installations continue to support `SPOTCI_SIZE_RATES` and the default Iowa estimates.
 
 Installation-wide adaptive pricing and the monthly cost report serve distinct purposes. The per-allocation rate drives bounded sizing decisions. The monthly report accounts for the full bill and team overhead.
+
+## Collect AWS usage from a named installation
+
+The source checkout includes a read-only collector. Prepare an explicit resource manifest using the outputs of the installed Terraform release. The example below uses fictional names and IDs.
+
+```json
+{
+  "account_id": "123456789012",
+  "region": "us-east-1",
+  "asg_names": ["spotci"],
+  "lambda_functions": ["spotci-controller", "spotci-webhook", "spotci-gateway"],
+  "queue_names": ["spotci-reconcile", "spotci-reconcile-dlq"],
+  "dynamodb_tables": ["spotci-state"],
+  "log_groups": ["/aws/lambda/spotci-controller", "/aws/lambda/spotci-webhook", "/aws/lambda/spotci-gateway"],
+  "snapshot_ids": ["snap-0123456789abcdef0"],
+  "api_ids": ["exampleapi1", "exampleapi2"],
+  "secret_ids": ["spotci/github-private-key", "spotci/github-webhook-secret"],
+  "artifact_buckets": ["spotci-artifacts-123456789012-us-east-1"],
+  "root_disk_gib": 30,
+  "public_worker_ipv4": true
+}
+```
+
+Use a renewable AWS profile with read-only access to these named resources, CloudWatch metrics, Lambda platform report logs, and EC2 Spot price history. The collector verifies the AWS account and ASG ownership tags before gathering metrics. Secret requests retrieve metadata only.
+
+Prepare a worksheet with rates using the template above. Collect the idle interval after it has ended, allowing time for metrics to arrive.
+
+```sh
+python3 scripts/aws_cost_usage.py --resources resources.json --profile my-read-only-profile \
+  --start 2026-12-17T00:00:00Z --end 2026-12-18T00:00:00Z \
+  --kind idle --successful-jobs 0 --success-source "Observed empty CI queue throughout interval" \
+  --worksheet costs.json --output ../private-cost-evidence/idle
+
+spotci costs report --input ../private-cost-evidence/idle/cost-inputs.json --json
+```
+
+Use aligned whole-minute UTC windows no longer than 14 days. A full idle day can establish zero worker occupancy when ASG group metrics are continuously emitted at zero. A current zero-instance inventory by itself cannot establish an entire historical idle period.
+
+For the busy interval provide the successful-job count and a curated attempt manifest from the installation's actual job timelines. Include all worker executions, including failures and interrupted attempts, with exact worker IDs and observed times. An incomplete manifest must set `complete` to false. The collector then preserves allocation classifications as unknown.
+
+```json
+{
+  "complete": true,
+  "source": "Verified SpotCI job timelines for the entire observation window",
+  "attempts": [
+    {"instance_id": "i-0123456789abcdef0", "started_at": "2026-12-18T10:00:30Z", "finished_at": "2026-12-18T10:09:00Z", "outcome": "success"}
+  ]
+}
+```
+
+```sh
+python3 scripts/aws_cost_usage.py --resources resources.json --profile my-read-only-profile \
+  --start 2026-12-18T10:00:00Z --end 2026-12-18T10:15:00Z \
+  --kind busy --successful-jobs 1 --success-source "Verified job timeline" \
+  --attempts attempts.json --idle-evidence ../private-cost-evidence/idle/evidence.json \
+  --worksheet ../private-cost-evidence/idle/cost-inputs.json \
+  --output ../private-cost-evidence/busy
+
+spotci costs report --input ../private-cost-evidence/busy/cost-inputs.json --json
+```
+
+The collector estimates worker allocation duration from EC2 launch time and ASG termination activity, integrates historical Spot rates across the observed lifetime, and uses the supplied job attempt windows to split execution and overhead. It captures the original evidence separately from modeled costs. For Lambda, it extracts billed duration and memory from platform REPORT summaries when the report count matches observed invocations. It discards source log messages. For other control-plane services it records the available CloudWatch usage meters and subtracts a prorated idle baseline from the busy interval.
+
+An absent metric is unknown even when the current resource is idle. SQS message counters cannot determine billable requests, and snapshot logical capacity cannot establish the charged incremental storage. Some charges and shared account allowances are available only in billing data. Fill the remaining worksheet fields using the invoice and observed operator time before drawing a conclusion about monthly savings.
+
+Evidence includes resource identifiers and timing. Keep its output directory outside the public checkout and review it before sharing.
