@@ -117,6 +117,32 @@ class WorksheetTests(unittest.TestCase):
         self.assertIsNone(by_id["idle_lambda_compute"]["quantity"])
         self.assertIsNone(by_id["retained_ebs"]["quantity"])
 
+    def test_snapshot_upper_bound_and_incomplete_inventory(self):
+        resources, worksheet, evidence = fixture()
+        resources["snapshot_ids"] = ["snap-a1", "snap-b2"]
+        worksheet["items"].append({"id": "ami_snapshots", "basis": "monthly", "usage": {"quantity": None}})
+        evidence["inventory"]["snapshots"] = {
+            "snap-a1": {"state": "completed", "full_snapshot_bytes": 10 * 1024**3, "logical_volume_gib": 20},
+            "snap-b2": {"state": "completed", "full_snapshot_bytes": None, "logical_volume_gib": 20},
+        }
+        update_worksheet(worksheet, resources, evidence, "idle", None, None)
+        snapshot = next(i["usage"] for i in worksheet["items"] if i["id"] == "ami_snapshots")
+        self.assertEqual(snapshot["quantity"], 30)
+        self.assertEqual(snapshot["evidence"], "estimate")
+        self.assertIn("upper bound", snapshot["source"])
+        self.assertEqual(evidence["retained_snapshot_storage_estimate"]["logical_capacity_fallback_count"], 1)
+        self.assertIsNone(evidence["retained_snapshot_storage_estimate"]["actual_billed_incremental_gib"])
+        resources, worksheet, incomplete = fixture()
+        resources["snapshot_ids"] = ["snap-a1", "snap-b2"]
+        worksheet["items"].append({"id": "ami_snapshots", "basis": "monthly", "usage": {"quantity": None}})
+        incomplete["inventory"]["snapshots"] = {
+            "snap-a1": {"state": "completed", "full_snapshot_bytes": 10 * 1024**3},
+            "snap-b2": {"state": "pending", "logical_volume_gib": 20},
+        }
+        update_worksheet(worksheet, resources, incomplete, "idle", None, None)
+        snapshot = next(i["usage"] for i in worksheet["items"] if i["id"] == "ami_snapshots")
+        self.assertIsNone(snapshot["quantity"])
+
     def test_busy_subtracts_idle_and_does_not_infer_from_sparse_metrics(self):
         resources, worksheet, idle = fixture()
         update_worksheet(worksheet, resources, idle, "idle", None, None)

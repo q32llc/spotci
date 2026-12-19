@@ -114,7 +114,7 @@ spotci costs report --input ../private-cost-evidence/busy/cost-inputs.json --jso
 
 The collector estimates worker allocation duration from EC2 launch time and ASG termination activity, integrates historical Spot rates across the observed lifetime, and uses the supplied job attempt windows to split execution and overhead. It captures the original evidence separately from modeled costs. For Lambda, it extracts billed duration and memory from platform REPORT summaries when the report count matches observed invocations. It discards source log messages. For other control-plane services it records the available CloudWatch usage meters and subtracts a prorated idle baseline from the busy interval.
 
-An absent metric is unknown even when the current resource is idle. SQS message counters cannot determine billable requests, and snapshot logical capacity cannot establish the charged incremental storage. Some charges and shared account allowances are available only in billing data. Fill the remaining worksheet fields using the invoice and observed operator time before drawing a conclusion about monthly savings.
+An absent metric is unknown even when the current resource is idle. SQS message counters cannot determine billable requests. For a complete named snapshot inventory, the collector estimates a conservative storage upper bound by summing completed snapshots’ full sizes, using logical volume capacity only when full-size metadata is unavailable. Actual billed incremental storage remains unknown because snapshot sharing may reduce charges. Some charges and shared account allowances are available only in billing data. Fill the remaining worksheet fields using the invoice and observed operator time before drawing a conclusion about monthly savings.
 
 Evidence includes resource identifiers and timing. Keep its output directory outside the public checkout and review it before sharing.
 
@@ -143,3 +143,24 @@ python3 scripts/aws_cost_manifest.py attempts \
 The generator checks terminal GitHub/SpotCI identity and timing, recovery loss observations, capped-queue terminal records, and coverage of all declared demo runs. Add `--confirm-complete-window` when you have established that no unrelated worker execution occurred during the selected interval. Incomplete rollout records, absent terminal evidence, and attempts crossing the selected boundaries keep the manifest incomplete. Additional demo files can be supplied with repeated `--evidence` flags.
 
 Use the resulting attempt manifest's `successful_jobs` and `source` values as the collector's successful-job count and source for that exact window. Both manifest commands operate offline and create private files with mode 0600.
+
+### Preserve busy evidence before terminated workers disappear
+
+EC2 may stop returning terminated instance details before a full idle day is available. Collect the busy evidence as soon as its window has ended, omitting `--idle-evidence` while the comparison window is still pending. This preserves the instance lifetimes, Spot prices and available service meters. The initial worksheet will leave incremental service costs unknown.
+
+After measuring a separate idle day, combine both observations offline:
+
+```sh
+python3 scripts/aws_cost_replay.py \
+  --busy-evidence ../private-cost-evidence/busy-preliminary/evidence.json \
+  --idle-evidence ../private-cost-evidence/idle/evidence.json \
+  --attempts ../private-cost-evidence/attempts.json \
+  --worksheet costs.json \
+  --output ../private-cost-evidence/replayed
+
+spotci costs report --input ../private-cost-evidence/replayed/cost-inputs.json --json
+```
+
+Use the preserved original worksheet or its preliminary busy output for `--worksheet`. The replay recomputes observed service totals from both original evidence files, applies the idle baseline, and uses the idle-period retained-resource snapshot for recurring costs. It validates account, region, named resources, non-overlapping windows, a full idle day and matching complete attempt coverage. Neither original evidence file is modified. This command makes no AWS requests.
+
+If an immutable worker image was upgraded or removed between the busy and idle observations, pass `--allow-snapshot-change` to acknowledge the difference in retained snapshot IDs. Account, region, worker disk and public IPv4 settings, and every other named-resource field must still match. The replay preserves both scopes and records the removed and added snapshot IDs. Recurring image storage is estimated from the later idle-period inventory, while historical busy compute uses its captured worker lifetimes and prices.

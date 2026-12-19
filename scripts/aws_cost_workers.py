@@ -77,6 +77,11 @@ def group_lifetimes(aws, account, region, group_name, start, end):
     for identifier in sorted(worker_ids):
         current = metadata.get(identifier, {})
         launch, retirement = launches.get(identifier, {}), terminations.get(identifier, {})
+        # A verified terminal activity before the window excludes this
+        # instance even when EC2 no longer retains its metadata or ASG has
+        # dropped an earlier launch from activity history.
+        if retirement and utc(retirement["EndTime"]) <= start:
+            continue
         if not current.get("LaunchTime") and not launch:
             unknown.append(f"{identifier}: missing launch timestamp")
             continue

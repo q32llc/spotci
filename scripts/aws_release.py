@@ -57,6 +57,10 @@ def package_aws(args):
         for name in ('release.py', 'aws_release.py', 'aws_install.py', 'register-github-app.py',
                      'aws_cost_usage.py', 'aws_cost_metrics.py', 'aws_cost_workers.py', 'aws_cost_manifest.py'):
             shutil.copy2(source / 'scripts' / name, payload / 'scripts' / name)
+        # Earlier signed source revisions predate offline cost replay.
+        replay = source / 'scripts/aws_cost_replay.py'
+        if replay.is_file():
+            shutil.copy2(replay, payload / 'scripts/aws_cost_replay.py')
         (payload / 'image/aws').mkdir(parents=True)
         for name in ('build.py', 'verify.py', 'README.md', 'resources.py', 'journal.py', 'status.py', 'builder-startup.sh'):
             shutil.copy2(source / 'image/aws' / name, payload / 'image/aws' / name)

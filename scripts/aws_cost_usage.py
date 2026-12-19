@@ -196,6 +196,35 @@ def estimate_storage(worksheet, resources, evidence):
         size = sum(inv["artifact_buckets"][name]["current_standard_object_bytes"] for name in resources["artifact_buckets"]) / (1024**3)
         set_usage(worksheet, "artifact_storage", size,
                   f"Unversioned standard S3 object byte inventory at {observed}; point-in-time estimate")
+    snapshots = inv.get("snapshots", {})
+    required = resources["snapshot_ids"]
+    if required and all(snapshots.get(identifier, {}).get("state") == "completed" for identifier in required):
+        sizes = []
+        full_count = 0
+        logical_count = 0
+        for identifier in required:
+            snapshot = snapshots[identifier]
+            full = snapshot.get("full_snapshot_bytes")
+            logical = snapshot.get("logical_volume_gib")
+            if type(full) is int and full >= 0:
+                sizes.append(full / (1024**3))
+                full_count += 1
+            elif type(logical) is int and logical > 0:
+                sizes.append(logical)
+                logical_count += 1
+            else:
+                break
+        if len(sizes) == len(required):
+            total = sum(sizes)
+            evidence["retained_snapshot_storage_estimate"] = {
+                "upper_bound_gib": total, "full_snapshot_count": full_count,
+                "logical_capacity_fallback_count": logical_count,
+                "actual_billed_incremental_gib": None,
+            }
+            set_usage(worksheet, "ami_snapshots", total,
+                      f"Conservative retained-image upper bound at {observed}: "
+                      f"{full_count} completed full snapshot sizes and {logical_count} logical disk-capacity fallbacks. "
+                      "Actual billed incremental storage remains unknown; sharing may reduce charges.")
     if resources["secret_ids"] and set(inv["secrets"]) == set(resources["secret_ids"]):
         count = sum(not entry["pending_deletion"] for entry in inv["secrets"].values())
         set_usage(worksheet, "secret_storage", count, f"Named Secrets Manager metadata at {observed}, active secrets projected for month")
@@ -280,7 +309,7 @@ def worker_metrics(worksheet, resources, evidence, attempts, kind):
                       "Estimated allocated hours × configured public worker IPv4", basis="per_success")
 
 
-def update_worksheet(worksheet, resources, evidence, kind, idle, attempts):
+def update_worksheet(worksheet, resources, evidence, kind, idle, attempts, include_inventory=True):
     if worksheet["provider"] != "aws" or worksheet["region"] != resources["region"]:
         raise ValueError("worksheet provider/region differs from resource manifest")
     totals = metric_totals(evidence, resources)
@@ -304,12 +333,16 @@ def update_worksheet(worksheet, resources, evidence, kind, idle, attempts):
             if idle_value is not None:
                 adjusted = max(0, value - idle_value * evidence["hours"] / idle["hours"])
                 set_usage(worksheet, "job_" + key, adjusted,
-                          source + "; subtract prorated observed idle activity",
+                          source + "; subtract prorated observed idle activity, clamped at zero",
                           evidence, basis="per_success", measured=True)
-    estimate_storage(worksheet, resources, evidence)
+    if include_inventory:
+        estimate_storage(worksheet, resources, evidence)
     worker_metrics(worksheet, resources, evidence, attempts, kind)
-    if kind == "busy" and idle is None:
-        evidence["busy_service_cost_status"] = "idle evidence required to isolate incremental service consumption"
+    if kind == "busy":
+        if idle is None:
+            evidence["busy_service_cost_status"] = "idle evidence required to isolate incremental service consumption"
+        else:
+            evidence["busy_service_cost_status"] = "incremental usage derived where both busy and idle meters are observed"
 
 
 def main():
