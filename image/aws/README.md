@@ -16,7 +16,7 @@ From the core checkout:
 image/aws/build.py \
   --account 123456789012 --region us-east-1 \
   --base-image ami-0123456789abcdef0 \
-  --revision HEAD --signing-key /path/to/release-private-key.pem \
+  --revision HEAD --signing-key /path/to/image-private-key.pem \
   --output /path/to/aws-image-release --retain-ami
 ```
 
@@ -56,15 +56,15 @@ identifies resources owned by that attempt. The builder completes cleanup and
 retries an unfinished build, or reuses a verified signed AMI from a completed
 build.
 
-The release signing key stays on the publisher. The output directory
+Generate and retain a customer-owned Ed25519 image signing key as described in the [AWS installation guide](https://github.com/q32llc/spotci/blob/main/docs/aws-install.md). The release publisher signs the distributed software, and your image signing key signs the private AMI reference. The output directory
 contains `ami-reference.json` and its detached signature `ami-reference.sig`.
 Before using the image, verify the signature, exact revision and account,
 and that EC2 reports the matching private AMI as available:
 
 ```sh
 python image/aws/verify.py --bundle /path/to/aws-image-release \
-  --public-key /path/to/release-public-key.pem \
-  --fingerprint RELEASE_KEY_SHA256 \
+  --public-key /path/to/image-public-key.pem \
+  --fingerprint AMI_KEY_SHA256 \
   --account 123456789012 --region us-east-1 \
   --revision COMMIT_SHA
 ```

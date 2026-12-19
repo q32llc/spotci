@@ -19,6 +19,8 @@ SpotCI is a free, open-source runner manager for Google Cloud and AWS. It starts
 
 Choose the cloud account or project where your runners should execute. Both installation paths require billing, available Spot compute capacity and a GitHub organization where you can manage a private repository, GitHub App and runner group.
 
+[Download and verify a signed release](docs/download.md) from the [SpotCI releases page](https://github.com/q32llc/spotci/releases).
+
 | Provider | Installation |
 | --- | --- |
 | Google Cloud | [Install from source](docs/install.md) or [install from a signed release](docs/release-install.md). |
@@ -65,6 +67,7 @@ The [cost guide](docs/costs.md) explains the AWS usage worksheet, collector and 
 
 ## Documentation
 
+- [Download and verify signed releases](docs/download.md)
 - [Provider capability matrix](docs/capabilities.md)
 - [Install in Google Cloud from source](docs/install.md)
 - [Install in Google Cloud from a signed release](docs/release-install.md)

@@ -4,14 +4,7 @@ SpotCI runs in your own Google Cloud project. Use a dedicated project with billi
 
 ## Verify the release
 
-Obtain the three release files (`manifest.json`, `manifest.sig` and `spotci.tar.gz`) from the official release publication. Obtain `scripts/release.py`, `release-key.pem`, and `release-key.sha256` independently through the trusted SpotCI source repository and confirm the SHA-256 fingerprint of the release key through the release publisher's authenticated announcement. Keep that fingerprint pinned in your deployment configuration. If the key rotates, verify the replacement fingerprint independently before accepting new releases.
-
-With your trusted verifier and public key in the current directory, verify the release without running its contents:
-
-```sh
-python3 release.py verify --bundle ./download --public-key release-key.pem \
-  --fingerprint "$SPOTCI_RELEASE_KEY_FINGERPRINT"
-```
+Follow [Download and verify SpotCI](https://github.com/q32llc/spotci/blob/main/docs/download.md) to select `provider=gcp`, download and unpack `spotci-gcp-release.tar.gz`, and verify it using the trusted source tag and pinned key. The instructions use a working directory containing `spotci-source/` and `spotci-gcp-release/`. Keep using that working directory and the verified signing-key fingerprint for the commands below.
 
 Verification authenticates the manifest, checks the full archive digest and validates the service image digest and runner image identity. The release contains ready-to-run CLI executables, Terraform and installation scripts. It requires no SpotCI service account or enterprise entitlement.
 
@@ -20,8 +13,8 @@ Verification authenticates the manifest, checks the full archive digest and vali
 Set `FOUNDATION_ONLY=1` for the initial setup, choose the project and region explicitly, and run the trusted verifier:
 
 ```sh
-FOUNDATION_ONLY=1 python3 release.py install --bundle ./download \
-  --public-key release-key.pem --fingerprint "$SPOTCI_RELEASE_KEY_FINGERPRINT" \
+FOUNDATION_ONLY=1 python3 spotci-source/scripts/release.py install --bundle ./spotci-gcp-release \
+  --public-key spotci-source/release-key.pem --fingerprint "$SPOTCI_RELEASE_KEY_FINGERPRINT" \
   --project my-ci-project --region us-central1 --destination ./spotci-foundation
 ```
 
@@ -44,14 +37,14 @@ The publisher must grant public read access to the signed service image and runn
 ZONE=us-central1-a GITHUB_ORG=my-org GITHUB_REPOSITORY=my-org/private-repo \
 GITHUB_APP_ID=123 GITHUB_INSTALLATION_ID=456 GITHUB_RUNNER_GROUP_ID=789 \
 OPERATOR_MEMBER=user:operator@example.com VIEWER_MEMBER=user:operator@example.com \
-python3 release.py install --bundle ./download \
-  --public-key release-key.pem --fingerprint "$SPOTCI_RELEASE_KEY_FINGERPRINT" \
+python3 spotci-source/scripts/release.py install --bundle ./spotci-gcp-release \
+  --public-key spotci-source/release-key.pem --fingerprint "$SPOTCI_RELEASE_KEY_FINGERPRINT" \
   --project my-ci-project --region us-central1 --destination ./spotci-installed
 ```
 
 For the first project, Google Cloud may require OAuth consent setup through Cloud Console. Set `IAP_INITIAL_SETUP=1` if needed, complete Identity-Aware Proxy setup, then repeat the install without that setting. Use a new empty destination for each run. The console URL is printed with the deployment outputs.
 
-Run a workflow with `runs-on: [self-hosted, spotci]`; open the console to see the job timeline. Choose the executable under `bin/` that matches your operating system and architecture, and copy it to a location on your `PATH` named `spotci`. Set `SPOTCI_URL` to your console origin. For delegated access, set `OPERATOR_MEMBER` to the primary operator and use `ADDITIONAL_OPERATOR_MEMBERS` and `ADDITIONAL_VIEWER_MEMBERS` as JSON arrays of explicit Google user members. For example, `ADDITIONAL_OPERATOR_MEMBERS='["user:operator@example.com"]'`. Each user signs in using their own identity, and operation audit entries record that identity. See [job lookup and operator authentication](job-lookup.md).
+Run a workflow with `runs-on: [self-hosted, spotci]`; open the console to see the job timeline. Choose the executable under `spotci-installed/bin/` that matches your operating system and architecture, and copy it to a location on your `PATH` named `spotci`. Set `SPOTCI_URL` to your console origin. For delegated access, set `OPERATOR_MEMBER` to the primary operator and use `ADDITIONAL_OPERATOR_MEMBERS` and `ADDITIONAL_VIEWER_MEMBERS` as JSON arrays of explicit Google user members. For example, `ADDITIONAL_OPERATOR_MEMBERS='["user:operator@example.com"]'`. Each user signs in using their own identity, and operation audit entries record that identity. See [job lookup and operator authentication](job-lookup.md).
 
 ## Upgrade and rollback
 
@@ -62,7 +55,7 @@ Download the desired signed release and verify it against your pinned release ke
 Stop submitting workflows and let active workers finish. Use the currently installed signed release. Teardown checks all worker size groups and pending capacity; opted-in warm spending is disabled before the idle check. Choose `--retention foundation` to remove the runtime and preserve foundation resources for reinstall, or `--retention archive` to additionally remove the worker network and reconciliation queue. Both options retain the installation databases, history/build/state buckets, secrets and registry so you can inspect or retrieve data after uninstalling. The command reports retained resources. Revoke the GitHub App installation manually if retiring it permanently.
 
 ```sh
-python3 release.py uninstall --bundle ./download --public-key release-key.pem \
+python3 spotci-source/scripts/release.py uninstall --bundle ./spotci-gcp-release --public-key spotci-source/release-key.pem \
   --fingerprint "$SPOTCI_RELEASE_KEY_FINGERPRINT" --project my-ci-project \
   --region us-central1 --destination ./spotci-uninstall --retention archive
 ```
