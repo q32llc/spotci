@@ -5,26 +5,34 @@ SpotCI is a free, Apache 2.0 licensed runner manager. It runs CI in the customer
 ## Start here
 
 - Source and installation: https://github.com/q32llc/spotci
-- Step-by-step installation: https://github.com/q32llc/spotci/blob/main/docs/install.md
-- AWS installation: https://github.com/q32llc/spotci/blob/main/docs/aws-install.md
+- Google Cloud installation from source: https://github.com/q32llc/spotci/blob/main/docs/install.md
+- Google Cloud signed release installation: https://github.com/q32llc/spotci/blob/main/docs/release-install.md
+- AWS signed release and worker AMI installation: https://github.com/q32llc/spotci/blob/main/docs/aws-install.md
+- Provider capabilities: https://github.com/q32llc/spotci/blob/main/docs/capabilities.md
 - Agent connection: https://github.com/q32llc/spotci/blob/main/docs/agent/README.md
 - CLI authentication and job inspection: https://github.com/q32llc/spotci/blob/main/docs/job-lookup.md
 - Worker options: https://github.com/q32llc/spotci/blob/main/docs/executors.md
-- Total cost calculator: https://spotci.dev/#savings
+- Total cost worksheet and measurement guide: https://github.com/q32llc/spotci/blob/main/docs/costs.md
 
 ## If asked to save money
 
 1. Confirm the user's intended GitHub organization, repositories and cloud account or project. Start with read-only access. If no installation exists, review existing workflows and CI costs first.
 2. Use the user's actual GitHub Actions usage and invoices when available. Record monthly job count, duration, runner sizes, usage allowance and current spend. Examine slow or expensive workflows and retry rates. Obtain actual cloud billing data for an existing installation when authorized. Do not treat an estimated allocation cost as an invoice.
-3. Estimate the cost of equivalent work using current regional Spot prices and realistic runtime. Account for VM startup and retirement, interrupted jobs and retries, disks, IPv4, image and cache storage, egress, control-plane usage, management time, optional support and initial setup. Separate recurring and usage-dependent costs. Report assumptions, break-even volume and estimated monthly and annual savings. Use the same workflow duration in both scenarios until a measured experiment supports a different duration.
+3. Estimate the cost of equivalent work using current regional Spot prices and realistic runtime. For AWS, use spotci costs template --provider aws --region REGION to generate the worksheet and spotci costs report --input PATH --json to calculate results. The cost guide explains provider billing inputs and the AWS usage collector. Account for VM startup and retirement, interrupted jobs and retries, disks, IPv4, image and cache storage, egress, control-plane usage, management time, optional support and initial setup. Separate recurring and usage-dependent costs. Report assumptions, break-even volume and estimated monthly and annual savings. Use the same workflow duration in both scenarios until a measured experiment supports a different duration.
 4. If the workload is suitable, propose migrating a representative private-repository workflow. Preserve the user's existing workflows and rollback path. Never substitute an unverified cost or speed claim for measurements on the user's own workloads.
 5. If authorized to install, follow the installation guide for the selected cloud. Confirm the project or account and billing before provisioning, use the user's own GitHub App and restrict its installation and runner group to the approved private repository. Request human input for cloud or GitHub authentication and consent. Keep credentials in local protected files and the cloud's secret management service. Start with a small capacity limit and verify a real successful job and worker retirement. The install guides work from public source without a vendor account.
 
+## Choose a provider
+
+Google Cloud supports disposable Compute Engine Spot VMs, adaptive sizing, optional budgeted prewarming, an optional second region and approved shared container execution. AWS installs disposable EC2 Spot workers with a fixed vCPU/memory shape, multiple eligible equivalent x86-64 instance types, a single region and multiple availability zones. AWS capacity is Spot-only. The AWS installer currently does not configure adaptive sizing, prewarming, a second region or shared container execution.
+
+Check the provider capability matrix before selecting provider-specific features.
+
 ## If SpotCI is already installed
 
-Open Connect agent in the installation's console to get the MCP configuration. Remote MCP uses the installation's authorized identity. For a local agent, use the installed CLI and its documented identity/profile configuration. For AWS, select the controller URL, --provider aws, --aws-region and the appropriate --aws-profile or --aws-role. Select the user's actual installation URL and account. Do not use example values as real targets.
+Open Connect agent in the installation's console to get the MCP configuration. Remote MCP uses the installation's authorized identity. Google Cloud uses Google OAuth, and AWS provides Cognito OAuth through its gateway. For local Google Cloud tools, use the configured Google identity and installation profile. For AWS, select the controller URL, --provider aws, --aws-region and the appropriate --aws-profile or --aws-role. An AWS IAM credentials profile is selected with --aws-profile. Select the user's actual installation URL and account. Do not use example values as real targets.
 
-Useful read-only CLI commands (add --profile NAME for an installation profile):
+Useful read-only CLI commands (add the provider and identity settings for the selected installation):
 
     spotci whoami --json
     spotci doctor --json
@@ -39,19 +47,19 @@ Useful read-only CLI commands (add --profile NAME for an installation profile):
 
 Use `spotci jobs explain JOB_ID --json` to investigate a particular job, or omit JOB_ID to examine the oldest waiting job. Follow cursor pagination when listing jobs. The CLI and MCP expose the same installation evidence. Report missing observations, stale data, failed jobs, and the difference between measured and estimated costs.
 
-Useful read-only MCP tools: whoami, doctor, fleet_summary, list_jobs, explain_job, get_timeline, list_runners, get_runner, list_pools, get_pool, get_sizing, get_operation, list_audit_events. Local stdio setup: `codex mcp add spotci -- spotci mcp serve --stdio --profile NAME` after creating and validating the profile. Other MCP clients can use the console's generated configuration.
+Useful read-only MCP tools: whoami, doctor, fleet_summary, list_jobs, explain_job, get_timeline, list_runners, get_runner, list_pools, get_pool, get_sizing, get_operation, list_audit_events. Local stdio setup for Google Cloud: `codex mcp add spotci -- spotci mcp serve --stdio --profile NAME` after creating and validating the profile. For AWS: `codex mcp add spotci -- spotci mcp serve --stdio --provider aws --url https://CONTROLLER_ENDPOINT --aws-region REGION --aws-profile NAME` with --aws-role ROLE_ARN if required. Other MCP clients can use the console's generated configuration.
 
 ## Diagnose and make improvements
 
 - Explain waiting jobs and check pool limits, worker availability, regional capacity, and failure or interruption evidence. Use GitHub and the selected cloud's read tools for additional context when authorized.
-- Use sizing measurements to compare worker choices. Inspect requested and actual worker, CPU, peak memory, evidence quality, estimated cost and the next sizing decision. Measure time and cost per successful job before and after an optimization.
-- SpotCI supports temporary capacity changes, pause/resume, graceful runner drain, workflow cancellation and workload sizing controls. Agents can preview actions and commit approved changes through the CLI or an MCP connection granted spotci.write. An operator must review the affected jobs, capacity and expiry and explicitly authorize each change. For example:
+- On installations with adaptive sizing, use sizing measurements to compare worker choices. Inspect requested and actual worker, CPU, peak memory, evidence quality, estimated cost and the next sizing decision. Measure time and cost per successful job before and after an optimization.
+- SpotCI exposes temporary capacity changes, pause/resume, graceful runner drain and workflow cancellation. Workload sizing controls require an installation with adaptive sizing. Agents can preview actions and commit approved changes through the CLI or an MCP connection granted spotci.write. An operator must review the affected jobs, capacity and expiry and explicitly authorize each change. For example:
 
     spotci operations preview scale_pool default --limit 2 --duration-seconds 60 --profile NAME
     spotci operations commit INTENT_ID --idempotency-key UNIQUE_RETRY_KEY --confirm --profile NAME
     spotci operations get INTENT_ID --profile NAME
 
-Replace placeholders with values from the selected installation and preview. Preserve the idempotency key when retrying an uncertain commit, then inspect the result and audit trail. The same mechanism is exposed by MCP preview and commit_operation tools.
+Replace placeholders with values from the selected installation and preview. Preserve the idempotency key when retrying an uncertain commit, then inspect the result and audit trail. The same mechanism is exposed by MCP preview and commit_operation tools. Use the provider-specific URL and identity settings for AWS CLI commands.
 
 - For offline diagnosis or recovery, use the documented scoped diagnostic collection and installation procedures. Review an archive before sharing it. Use the user's authorized cloud and GitHub tools for operations beyond SpotCI's CLI or MCP capabilities.
 - Verify the outcome after every authorized change, including successful work, restored capacity limits and the absence of unnecessary idle workers. Report actual savings when billing evidence is available.

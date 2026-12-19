@@ -66,6 +66,8 @@ def package_aws(args):
         shutil.copytree(source / 'docs/agent', payload / 'docs/agent')
         shutil.copy2(source / 'docs/job-lookup.md', payload / 'docs/job-lookup.md')
         shutil.copy2(source / 'docs/costs.md', payload / 'docs/costs.md')
+        if (source / 'docs/capabilities.md').is_file():
+            shutil.copy2(source / 'docs/capabilities.md', payload / 'docs/capabilities.md')
         (payload / 'bin').mkdir()
         for os_name, architecture in (('linux', 'amd64'), ('linux', 'arm64'), ('darwin', 'amd64'), ('darwin', 'arm64')):
             env = dict(os.environ, CGO_ENABLED='0', GOOS=os_name, GOARCH=architecture)

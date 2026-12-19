@@ -105,6 +105,9 @@ def package(args):
             shutil.copy2(source / 'docs' / name, target)
         if (source / 'docs' / 'executors.md').is_file():
             shutil.copy2(source / 'docs' / 'executors.md', payload / 'docs' / 'executors.md')
+        for name in ('capabilities.md', 'costs.md', 'agent/agents.txt'):
+            if (source / 'docs' / name).is_file():
+                shutil.copy2(source / 'docs' / name, payload / 'docs' / name)
         for name in ('executor-slot.yml', 'executor-demo.yml'):
             template = source / 'scripts' / 'executor-github' / name
             if template.is_file():

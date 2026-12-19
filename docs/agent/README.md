@@ -2,13 +2,17 @@
 
 Open **Connect agent** in your installation's console and copy its generated URL or client configuration. For a remote client that supports Streamable HTTP and MCP OAuth, add that URL as an MCP server and sign in with your authorized installation identity.
 
-For a local Google Cloud client, first sign in with gcloud, then create an installation profile in your config directory (usually ~/.config/spotci/profiles/dev.json).
+Choose the identity and local connection settings for your provider. See the [provider capability matrix](https://github.com/q32llc/spotci/blob/main/docs/capabilities.md) for supported operations.
+
+## Google Cloud
+
+For a local Google Cloud client, sign in with your installation's Google OAuth client using [CLI authentication](../job-lookup.md), or use an existing authorized gcloud identity. Create an installation profile in your config directory (usually ~/.config/spotci/profiles/dev.json).
 
 ```json
-{"url":"https://ci.example.org","account":"you@example.org"}
+{"url":"https://ci.example.org","account":"you@example.org","auth_file":"/home/you/.config/spotci/operator-credentials.json"}
 ```
 
-Use your actual installation URL and account. This profile selects a gcloud account without modifying its global configuration. Existing SpotCI operator credentials can be selected with an optional auth_file field.
+Use your actual installation URL, account and absolute path to the local credential file created by `spotci auth login`. Omit `auth_file` when using an authorized gcloud identity. The profile selects the account without modifying gcloud's global configuration.
 
 Check the selected identity:
 
@@ -29,8 +33,9 @@ For Codex CLI:
 codex mcp add spotci -- spotci mcp serve --stdio --profile dev
 ```
 
-For an AWS installation, authenticate your AWS CLI with the authorized role
-or profile. Use the controller URL and region printed by the installer.
+## AWS
+
+For local CLI and MCP access, authenticate your AWS profile for the intended account (for example, with AWS IAM Identity Center if your profile uses it). Use the controller URL and region printed by the installer. The `--aws-profile` option selects an AWS credentials profile.
 
 ```sh
 spotci whoami --provider aws --url https://CONTROLLER_ENDPOINT --aws-region us-east-1 --aws-profile dev
@@ -38,10 +43,13 @@ spotci doctor --provider aws --url https://CONTROLLER_ENDPOINT --aws-region us-e
 codex mcp add spotci -- spotci mcp serve --stdio --provider aws --url https://CONTROLLER_ENDPOINT --aws-region us-east-1 --aws-profile dev
 ```
 
-Add `--aws-role ROLE_ARN` when your AWS profile needs to assume the dedicated
-SpotCI operator role. See the [AWS installation guide](../aws-install.md).
+Add `--aws-role ROLE_ARN` when your AWS profile needs to assume the dedicated SpotCI operator role. For the browser and remote MCP, use the gateway URL and authorized Cognito account configured during installation. See the [AWS installation guide](https://github.com/q32llc/spotci/blob/main/docs/aws-install.md).
 
-Ask “Why is my oldest job waiting?” The agent should identify the same waiting job as the console Overview and `spotci jobs explain --profile dev`. A failed identity check requires selecting the correct profile or signing in again. Stale observations and missing lifecycle events must be reported explicitly.
+Local CLI and MCP requests use the authenticated AWS controller endpoint. Use the AWS provider, URL, region and identity flags for subsequent CLI commands as well.
+
+## Diagnose a queue
+
+Ask “Why is my oldest job waiting?” Compare the reported waiting job with the console Overview or `spotci jobs explain` using the corresponding provider and identity settings. A failed identity check requires selecting the correct profile or signing in again. Stale observations and missing lifecycle events must be reported explicitly.
 
 ## Confirm operator actions
 
@@ -61,9 +69,11 @@ spotci operations get INTENT_ID --profile dev
 spotci audit list --profile dev
 ```
 
-Keep the same retry key after an uncertain response. An agent can use the equivalent `scale_pool` preview and `commit_operation` tools. Other preview tools are `pause_pool`, `resume_pool`, `drain_runner` (specify the worker generation), `stop_slot` (specify the exact shared container slot ID and generation), and `cancel_run` (specify the entire workflow run ID). Review and explicitly confirm each proposed action.
+Keep the same retry key after an uncertain response. An agent can use the equivalent `scale_pool` preview and `commit_operation` tools. Other preview tools are `pause_pool`, `resume_pool`, `drain_runner` (specify the worker generation), and `cancel_run` (specify the entire workflow run ID). Google Cloud installations with shared container execution can also use `stop_slot` (specify the exact shared container slot ID and generation). Review and explicitly confirm each proposed action.
 
-## Inspect automatic worker sizing
+## Inspect automatic worker sizing on Google Cloud
+
+The Google Cloud installer configures adaptive sizing. The standard AWS installer chooses a fixed vCPU/memory shape that may include equivalent x86-64 instance types.
 
 Open a job's **Worker sizing** section to see its requested and actual worker, the reason and evidence for the decision, measured CPU and memory, estimated cost, and the next decision for comparable jobs.
 
@@ -81,12 +91,25 @@ spotci operations preview auto_size JOB_ID --profile dev
 
 Review the returned decision and affected scope before confirming the selected intent. Existing running jobs continue using their current workers. Future allocations follow the confirmed workload policy.
 
-## Inspect regional placement
+## Inspect regional placement on Google Cloud
 
-Installations can optionally enable a second location. An unchanged workflow can use either permitted location when preferred capacity is occupied or unavailable. To keep a job in a selected logical location, use its additional runner label:
+Google Cloud installations can optionally enable a second region. An unchanged workflow can use either permitted location when preferred capacity is occupied or unavailable. To keep a job in a selected logical location, use its additional runner label:
 
 ```yaml
 runs-on: [self-hosted, spotci, spotci-region-primary]
 ```
 
 Use `spotci-region-secondary` to restrict a job to the configured second location. A restricted job remains queued when that location has no permitted capacity. Check the console's regional placement evidence, `spotci jobs explain JOB_ID`, or MCP `explain_job` and `get_pool`.
+
+AWS installations use a single region across multiple availability zones.
+
+## Review CI costs
+
+Compare your current CI bill with total installation costs, including failed attempts, VM startup time, disk and retained image storage, network costs, supporting services and operator time. For AWS, generate the cost worksheet using the CLI and then fill in billing and usage inputs.
+
+```sh
+spotci costs template --provider aws --region us-east-1 > costs.json
+spotci costs report --input costs.json --json
+```
+
+The report preserves unknown quantities and missing rates. For the full usage collector and an explanation of estimates and billed amounts, see the [cost guide](https://github.com/q32llc/spotci/blob/main/docs/costs.md).
