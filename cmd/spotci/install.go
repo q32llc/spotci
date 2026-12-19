@@ -6,8 +6,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // The signed AWS release packages the CLI with its deployment script,
@@ -46,7 +48,32 @@ func installationCommand(command string, args []string, out io.Writer, in io.Rea
 	}
 	cmd := exec.Command("python3", append([]string{script, command}, forwarded...)...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, os.Stderr
-	return cmd.Run()
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	return runInstaller(cmd, signals)
+}
+
+// The CLI owns the terminal signal and forwards it to the Python installer.
+// A separate process group prevents Ctrl-C from killing both the wrapper and
+// Terraform independently while Terraform is trying to persist partial state.
+func runInstaller(cmd *exec.Cmd, signals <-chan os.Signal) error {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case sig := <-signals:
+			// One graceful interrupt. Further terminal interrupts are intercepted
+			// while the child finishes its state-preserving shutdown.
+			_ = cmd.Process.Signal(sig)
+		case <-done:
+		}
+	}()
+	return cmd.Wait()
 }
 
 func installerPath(root string) (string, error) {

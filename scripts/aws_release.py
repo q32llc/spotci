@@ -55,7 +55,7 @@ def package_aws(args):
                         ignore=shutil.ignore_patterns('.terraform', '*.tfstate*', '*.tfplan'))
         (payload / 'scripts').mkdir()
         for name in ('release.py', 'aws_release.py', 'aws_install.py', 'register-github-app.py',
-                     'aws_cost_usage.py', 'aws_cost_metrics.py', 'aws_cost_workers.py'):
+                     'aws_cost_usage.py', 'aws_cost_metrics.py', 'aws_cost_workers.py', 'aws_cost_manifest.py'):
             shutil.copy2(source / 'scripts' / name, payload / 'scripts' / name)
         (payload / 'image/aws').mkdir(parents=True)
         for name in ('build.py', 'verify.py', 'README.md', 'resources.py', 'journal.py', 'status.py', 'builder-startup.sh'):

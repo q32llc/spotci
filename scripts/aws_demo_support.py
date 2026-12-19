@@ -1,6 +1,7 @@
 """Shared command and evidence helpers for the live AWS acceptance demo."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -141,6 +142,8 @@ class Installation:
 
     def jobs(self, run, attempt):
         payload = json.loads(self.gh("api", f"repos/{self.repo}/actions/runs/{run}/attempts/{attempt}/jobs?per_page=100"))
+        if payload["total_count"] == 0:
+            return None
         if payload["total_count"] != 1 or payload["jobs"][0]["name"] != "Verify SpotCI worker":
             raise RuntimeError("Unexpected verification workflow jobs")
         return payload["jobs"][0]
@@ -181,6 +184,11 @@ class Installation:
             return None
         if timeline["status"] != "completed" or timeline["conclusion"] != "success":
             return None
+        if (raw.get("run_id") != run or timeline.get("run_id") != run or
+                raw.get("id") != timeline.get("id") or raw.get("runner_id") != timeline.get("runner_id") or
+                raw.get("runner_name") != timeline.get("runner_name") or not raw.get("started_at") or
+                not raw.get("completed_at")):
+            raise RuntimeError("Terminal fixture is missing worker attribution or timing evidence")
         if not {"queued", "booting", "running", "finished", "retired"}.issubset({e["kind"] for e in timeline["events"]}):
             return None
         explanation = self.cli("jobs", "explain", str(raw["id"]))
@@ -191,3 +199,31 @@ class Installation:
             raise RuntimeError("MCP timeline does not match successful workflow")
         return {"github_job": raw, "timeline": timeline, "explanation": explanation,
                 "mcp": agent}
+
+    def controller_cold_start(self, version, start_ms, end_ms):
+        output = self.aws("logs", "filter-log-events", "--log-group-name", f"/aws/lambda/{self.pool}-controller",
+                          "--start-time", str(start_ms), "--end-time", str(end_ms))
+        return cold_start_evidence(output["events"], version, start_ms, end_ms)
+
+
+def cold_start_evidence(events, version, start_ms, end_ms):
+    """Return only structured AWS runtime evidence of a new Lambda environment."""
+    starts = {}
+    reports = {}
+    for event in events:
+        at = event["timestamp"]
+        if not start_ms <= at <= end_ms:
+            continue
+        message = event["message"]
+        started = re.search(r"START RequestId:\s+(\S+)\s+Version:\s+(\S+)", message)
+        if started and started[2] == str(version):
+            starts[started[1]] = at
+        reported = re.search(r"REPORT RequestId:\s+(\S+).*?Init Duration:\s+([0-9.]+)\s+ms", message, re.S)
+        if reported:
+            reports[reported[1]] = (at, float(reported[2]))
+    for request_id, started in sorted(starts.items(), key=lambda row: row[1]):
+        reported = reports.get(request_id)
+        if reported and reported[0] >= started:
+            return {"request_id": request_id, "function_version": str(version), "start_ms": started,
+                    "report_ms": reported[0], "init_duration_ms": reported[1]}
+    return None

@@ -28,7 +28,7 @@ demo-queue:
 
 test-release:
 	python3 -m unittest discover -s scripts -p 'test_release*.py' -v
-	python3 -m unittest discover -s scripts -p 'test_aws_cost_usage.py' -v
+	python3 -m unittest discover -s scripts -p 'test_aws_cost*.py' -v
 	python3 -m unittest discover -s scripts -p 'test_aws*.py' -v
 	python3 -m unittest discover -s scripts -p 'test_register_github_app.py' -v
 	cd image/aws && python3 -m unittest discover -p 'test_*.py' -v

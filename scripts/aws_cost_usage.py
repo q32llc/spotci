@@ -339,6 +339,12 @@ def main():
                  or idle.get("hours",0)<24):
         raise ValueError("idle evidence must cover at least 24 hours with the same named resources")
     attempts = load(args.attempts) if args.attempts else None
+    if attempts and attempts.get("complete") is True:
+        if ((attempts.get("start") and utc(attempts["start"]) != start)
+                or (attempts.get("end") and utc(attempts["end"]) != end)
+                or (attempts.get("successful_jobs") is not None
+                    and attempts["successful_jobs"] != args.successful_jobs)):
+            raise ValueError("attempt manifest observation window or successful-job count differs from collector")
     evidence = collect(AWS(args.profile, resources["region"]), resources, start, end)
     evidence.update(kind=args.kind, resources=resources, successful_jobs=args.successful_jobs,
                     success_source=args.success_source)

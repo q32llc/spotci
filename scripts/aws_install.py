@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,9 +22,62 @@ BINDING = ('account_id', 'region', 'pool', 'github_org', 'github_repository', 'g
            'github_runner_group_id')
 
 
+class InstallerInterrupted(Exception):
+    """An interrupted installer has waited for its active command to exit."""
+
+
+class ChildCommands:
+    def __init__(self):
+        self.active = None
+        self.interrupted = False
+        self.forwarded = False
+
+    def interrupt(self, signum, frame):
+        # Repeated Ctrl-C can make Terraform abandon state persistence.
+        # Capture the first signal and deliver one gentle interrupt only.
+        self.interrupted = True
+        self.forward_interrupt()
+
+    def forward_interrupt(self):
+        if self.active is not None and not self.forwarded and self.active.poll() is None:
+            self.forwarded = True
+            try:
+                # Signal Terraform itself, not its provider process group.
+                # Terraform owns provider shutdown and the state transaction.
+                self.active.send_signal(signal.SIGINT)
+            except ProcessLookupError:
+                pass
+
+    def check(self):
+        if self.interrupted:
+            raise InstallerInterrupted()
+
+    def run(self, *args, capture=False):
+        self.check()
+        # Isolate commands from terminal SIGINT. The wrapper handles the
+        # signal and waits for Terraform's graceful state save before exit.
+        self.forwarded = False
+        process = subprocess.Popen(args, text=True, start_new_session=True,
+                                   stdout=subprocess.PIPE if capture else None)
+        self.active = process
+        if self.interrupted:
+            # Catch interruption between the pre-spawn check and Popen.
+            self.forward_interrupt()
+        try:
+            stdout, _ = process.communicate()
+        finally:
+            self.active = None
+        self.check()
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, args)
+        return stdout.strip() if capture else None
+
+
+commands = ChildCommands()
+
+
 def call(*args, capture=False):
-    result = subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE if capture else None)
-    return result.stdout.strip() if capture else None
+    return commands.run(*args, capture=capture)
 
 
 def aws(config, *args, output='json'):
@@ -238,9 +292,23 @@ def main():
         except BlockingIOError as exc:
             raise ValueError('Another installer is using this installation directory') from exc
         execute(args, config, directory)
+        commands.check()
+
+
+def validate_existing_state(directory):
+    state = directory / 'terraform.tfstate'
+    if not state.exists():
+        return
+    try:
+        value = json.loads(state.read_text())
+        if not isinstance(value, dict) or not isinstance(value.get('version'), int):
+            raise ValueError('invalid Terraform state document')
+    except (ValueError, OSError) as error:
+        raise ValueError('Existing Terraform state is empty or unreadable. Recover its managed resource identities before resuming.') from error
 
 
 def execute(args, config, directory):
+    validate_existing_state(directory)
     if args.command != 'uninstall':
         verify_controller_adoption(config, (directory / 'installation.json').exists())
     bind_installation(config, directory, args.apply)
@@ -265,4 +333,11 @@ def execute(args, config, directory):
 
 
 if __name__ == '__main__':
-    main()
+    signal.signal(signal.SIGINT, commands.interrupt)
+    signal.signal(signal.SIGTERM, commands.interrupt)
+    try:
+        main()
+    except InstallerInterrupted:
+        print('Installation interrupted after active command shutdown. Rerun with the same installation directory to resume.',
+              file=sys.stderr, flush=True)
+        raise SystemExit(130) from None

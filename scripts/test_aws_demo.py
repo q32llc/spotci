@@ -3,9 +3,10 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from aws_demo_support import Installation
+from aws_demo_support import Installation, cold_start_evidence
+from aws_demo_queue import queue_explanation, QueueScenario
 
 SCRIPT = Path(__file__).with_name("demo-aws.py")
 SPEC = importlib.util.spec_from_file_location("demo_aws", SCRIPT)
@@ -59,6 +60,127 @@ class DemoTests(unittest.TestCase):
         i.volumes.return_value = []
         i.registered.return_value = ["fixture"]
         self.assertIsNone(i.idle({"fixture"}))
+
+    def test_waiting_explanation_requires_both_interfaces_and_hard_cap(self):
+        value = {"reason": "pool_limit", "job": {"id": 42, "status": "queued"},
+                 "pool": {"limit": 2, "hard_limit": 2}}
+        self.assertTrue(queue_explanation(value, value, 42, 2))
+        self.assertFalse(queue_explanation(value, dict(value, reason="capacity_requested"), 42, 2))
+        self.assertFalse(queue_explanation(value, dict(value, pool={"limit": 1, "hard_limit": 2}), 42, 2))
+        self.assertFalse(queue_explanation(value, value, 43, 2))
+
+    def test_cold_start_requires_same_new_version_in_active_window(self):
+        events = [
+            {"timestamp": 90, "message": "START RequestId: early Version: 2"},
+            {"timestamp": 120, "message": "REPORT RequestId: early Init Duration: 1.2 ms"},
+            {"timestamp": 130, "message": "START RequestId: old Version: 1"},
+            {"timestamp": 140, "message": "REPORT RequestId: old Init Duration: 1.2 ms"},
+            {"timestamp": 150, "message": "START RequestId: warm Version: 2"},
+            {"timestamp": 160, "message": "REPORT RequestId: warm Duration: 2.0 ms"},
+            {"timestamp": 170, "message": "START RequestId: cold Version: 2"},
+            {"timestamp": 180, "message": "REPORT RequestId: cold Duration: 3.0 ms Init Duration: 4.5 ms"},
+        ]
+        result = cold_start_evidence(events, "2", 100, 200)
+        self.assertEqual(result["request_id"], "cold")
+        self.assertEqual(result["init_duration_ms"], 4.5)
+        self.assertIsNone(cold_start_evidence(events, "3", 100, 200))
+        self.assertIsNone(cold_start_evidence(events, "2", 100, 175))
+
+    def test_resume_inventory_distinguishes_partial_and_complete_state(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "terraform.tfstate"
+            foundation = {"module": "module.foundation", "type": "aws_dynamodb_table", "name": "pool",
+                          "mode": "managed", "instances": [{"attributes": {"id": "demo-table"}}]}
+            path.write_text(json.dumps({"resources": [foundation]}))
+            self.assertEqual(demo.partial_installation(path), {"module.foundation.aws_dynamodb_table.pool": "demo-table"})
+            worker = {"module": "module.workers", "type": "aws_autoscaling_group", "name": "worker",
+                      "mode": "managed", "instances": [{"attributes": {"id": "demo-worker"}}]}
+            gateway = {"module": "module.runtime", "type": "aws_lambda_alias", "name": "gateway",
+                       "mode": "managed", "instances": [{"attributes": {"id": "demo-gateway"}}]}
+            path.write_text(json.dumps({"resources": [foundation, worker, gateway]}))
+            with self.assertRaises(ValueError):
+                demo.partial_installation(path)
+
+    def test_restore_refuses_changed_capacity_policy(self):
+        installation = self.installation()
+        installation.cli = Mock(side_effect=[{"status": "succeeded", "scale_expires_at": "ours"},
+                                             {"pool": {"limit": 2, "base_limit": 1, "scale_expires_at": "other"}}])
+        mock_demo = Mock(installation=installation)
+        scenario = QueueScenario(mock_demo)
+        scenario.scale_intent = {"id": "scale"}
+        scenario.scale = {"status": "succeeded", "scale_expires_at": "ours"}
+        with self.assertRaises(RuntimeError):
+            scenario.restore()
+        self.assertEqual(installation.cli.call_count, 2)
+
+    def test_capped_queue_orchestration_targets_and_restores_only_fixture(self):
+        i = self.installation()
+        i.config["github_installation_id"] = 99
+        base = {"id": "demo", "limit": 1, "base_limit": 1, "hard_limit": 2}
+        capped = dict(base, limit=2, scale_expires_at="ours")
+        fleet = {"pool": capped, "running": 2, "queued": 1, "oldest_waiting": {"id": 13}}
+        explanation = {"reason": "pool_limit", "pool": capped, "job": {"id": 13, "status": "queued"}}
+        stage = {"scale": False, "restore": False}
+        def cli(*args):
+            if args[0] == "fleet":
+                return fleet if stage["scale"] and not stage["restore"] else {"pool": base}
+            if args[:2] == ("jobs", "explain"):
+                return explanation
+            if args[:2] == ("operations", "preview"):
+                kind, target = args[2:4]
+                op_id = "drain" if kind == "drain_runner" else ("restore" if stage["scale"] else "scale")
+                return {"id": op_id, "kind": kind, "target": target, "status": "previewed",
+                        "project": "123456789012", "installation_id": 99, "affected_jobs": [11]}
+            if args[:2] == ("operations", "commit"):
+                if args[2] == "scale":
+                    stage["scale"] = True
+                    return {"id": "scale", "status": "succeeded", "scale_expires_at": "ours"}
+                if args[2] == "drain":
+                    return {"id": "drain", "status": "pending"}
+                stage["restore"] = True
+                return {"id": "restore", "status": "succeeded"}
+            if args[:2] == ("operations", "get"):
+                status = {"scale": "succeeded", "drain": "succeeded", "restore": "expired"}[args[2]]
+                return {"id": args[2], "status": status, "scale_expires_at": "ours"}
+            raise AssertionError(args)
+        i.cli = Mock(side_effect=cli)
+        i.idle = Mock(return_value={"target_size": 0})
+        i.group = Mock(return_value={"DesiredCapacity": 2, "Instances": [{"InstanceId": "i-11"}, {"InstanceId": "i-12"}]})
+        i.mcp = Mock(return_value=explanation)
+        i.jobs = Mock(side_effect=lambda run, attempt: {"id": run, "status": "queued"} if run == 13 else {
+            "id": run, "status": "completed", "conclusion": "success",
+        })
+        def running(run, attempt):
+            identity = {"id": run, "instance_id": f"i-{run}", "runner_name": f"spotci-i-{run}-1", "generation": 1}
+            return {"id": run, "status": "in_progress"}, identity, {"instance_id": identity["instance_id"], "lifecycle": "spot"}
+        mock_demo = Mock(installation=i, runners=set(), request="fixture")
+        mock_demo.dispatch.side_effect = [(11, "holder-1"), (12, "holder-2"), (13, "waiting")]
+        mock_demo.running.side_effect = running
+        mock_demo.terminal.side_effect = lambda run, request, attempt: {
+            "github_job": {"run_id": run, "id": run, "status": "completed"},
+            "timeline": {"run_id": run, "id": run, "status": "completed"},
+            "explanation": {}, "mcp": {},
+        }
+        with patch("aws_demo_queue.poll", side_effect=lambda fn, *args: fn()):
+            scenario = QueueScenario(mock_demo)
+            scenario.run()
+        self.assertTrue(scenario.restored)
+        self.assertEqual(mock_demo.dispatch.call_count, 3)
+        self.assertEqual(mock_demo.terminal.call_count, 3)
+        self.assertTrue(stage["restore"])
+        i.cli.assert_any_call("operations", "preview", "drain_runner", "spotci-i-11-1", "--generation", "1")
+        mock_demo.save.assert_any_call(verified_capped_queue=True)
+        terminal_calls = [call.kwargs["queue_results"] for call in mock_demo.save.call_args_list
+                          if "queue_results" in call.kwargs]
+        self.assertEqual([result["github_job"]["run_id"] for result in terminal_calls[-1]], [11, 12, 13])
+        self.assertTrue(all(result["github_job"]["run_id"] == result["timeline"]["run_id"]
+                            for result in terminal_calls[-1]))
+
+
+    def test_job_not_visible_yet_is_pollable(self):
+        i = self.installation()
+        i.gh = Mock(return_value=json.dumps({"total_count": 0, "jobs": []}))
+        self.assertIsNone(i.jobs(7, 1))
 
 
 if __name__ == "__main__":

@@ -117,3 +117,29 @@ The collector estimates worker allocation duration from EC2 launch time and ASG 
 An absent metric is unknown even when the current resource is idle. SQS message counters cannot determine billable requests, and snapshot logical capacity cannot establish the charged incremental storage. Some charges and shared account allowances are available only in billing data. Fill the remaining worksheet fields using the invoice and observed operator time before drawing a conclusion about monthly savings.
 
 Evidence includes resource identifiers and timing. Keep its output directory outside the public checkout and review it before sharing.
+
+### Generate manifests from verified installation evidence
+
+The installer preserves an account/region/pool binding and a local Terraform state file. Generate the resource manifest without contacting AWS:
+
+```sh
+python3 scripts/aws_cost_manifest.py resources \
+  --installation ../private-installation-state \
+  --output ../private-cost-evidence/resources.json
+```
+
+The generator verifies the account, region and expected resource identities and writes only the names required for measurement. It obtains the current worker's backing snapshot IDs from the installed AMI data source. To include additional retained snapshots, such as a rollback image, pass `--retained-snapshot-id SNAPSHOT_ID` for each identified snapshot. Retain image inventory evidence for these extra IDs.
+
+For the acceptance demo, extract observed worker executions from its private evidence file:
+
+```sh
+python3 scripts/aws_cost_manifest.py attempts \
+  --evidence ../private-demo-evidence/evidence.json \
+  --start 2026-12-18T10:00:00Z --end 2026-12-18T11:00:00Z \
+  --confirm-complete-window \
+  --output ../private-cost-evidence/attempts.json
+```
+
+The generator checks terminal GitHub/SpotCI identity and timing, recovery loss observations, capped-queue terminal records, and coverage of all declared demo runs. Add `--confirm-complete-window` when you have established that no unrelated worker execution occurred during the selected interval. Incomplete rollout records, absent terminal evidence, and attempts crossing the selected boundaries keep the manifest incomplete. Additional demo files can be supplied with repeated `--evidence` flags.
+
+Use the resulting attempt manifest's `successful_jobs` and `source` values as the collector's successful-job count and source for that exact window. Both manifest commands operate offline and create private files with mode 0600.

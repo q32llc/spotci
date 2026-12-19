@@ -1,11 +1,17 @@
 import argparse
 import json
+import os
+import signal
+import sys
+import threading
+import time
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from aws_install import bind_installation, load_config, put_secret, Terraform, verify_controller_adoption
+from aws_install import (bind_installation, load_config, put_secret, Terraform, verify_controller_adoption,
+                         ChildCommands, InstallerInterrupted, validate_existing_state)
 from aws_release import validate_aws
 
 
@@ -84,6 +90,62 @@ class AWSInstallTest(unittest.TestCase):
             self.assertIn('apply', call.call_args.args)
             self.assertEqual(call.call_args.args[-1], str(tf.plan_file))
             self.assertEqual(json.loads(tf.values.read_text()), {'region': 'us-east-1'})
+
+    def test_interrupt_waits_for_child_state_save_and_never_runs_next_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            ready, saved = directory / "ready", directory / "saved"
+            child = """
+import pathlib, signal, sys, time
+ready, saved = map(pathlib.Path, sys.argv[1:])
+def stop(signum, frame):
+    # A second SIGINT during the state save would abandon the child.
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    time.sleep(0.15)
+    saved.write_text("partial state")
+    sys.exit(1)
+signal.signal(signal.SIGINT, stop)
+ready.touch()
+deadline = time.monotonic() + 5
+while time.monotonic() < deadline:
+    time.sleep(0.02)
+sys.exit(2)
+"""
+            commands = ChildCommands()
+            previous = signal.signal(signal.SIGINT, commands.interrupt)
+            def interrupt_when_ready():
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if ready.exists():
+                        os.kill(os.getpid(), signal.SIGINT)
+                        time.sleep(0.02)
+                        os.kill(os.getpid(), signal.SIGINT)
+                        return
+                    time.sleep(0.01)
+            thread = threading.Thread(target=interrupt_when_ready)
+            thread.start()
+            try:
+                with self.assertRaises(InstallerInterrupted):
+                    commands.run(sys.executable, "-c", child, str(ready), str(saved))
+                self.assertEqual(saved.read_text(), "partial state")
+                with self.assertRaises(InstallerInterrupted):
+                    commands.run(sys.executable, "-c", "raise RuntimeError('must not start')")
+            finally:
+                thread.join()
+                signal.signal(signal.SIGINT, previous)
+
+
+    def test_resume_rejects_truncated_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            validate_existing_state(directory)
+            state = directory / "terraform.tfstate"
+            state.write_text("")
+            with self.assertRaisesRegex(ValueError, "Recover"):
+                validate_existing_state(directory)
+            state.write_text('{"version": 4, "resources": []}')
+            validate_existing_state(directory)
+
 
     def test_AWS_manifest_validation(self):
         manifest = {'schema': 1, 'provider': 'aws', 'revision': 'a'*40, 'version': 'v1.0.0',
