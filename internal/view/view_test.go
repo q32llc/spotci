@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -133,5 +134,62 @@ func TestRecoveryViewSeparatesAttemptMetadataAndExecution(t *testing.T) {
 				t.Fatal("unclassified historical metadata was presented as executed")
 			}
 		})
+	}
+}
+
+func TestDoctorPreservesIdentityAndRunnerParity(t *testing.T) {
+	const fleetJSON = `{"installation_id":123,"project":"controller-project","observed_at":"2026-12-19T01:00:00Z","health":"degraded","runner_parity":{"status":"unknown","attempted_at":"2026-12-19T01:00:00Z","current":{"observed_at":"2026-12-19T01:00:00Z","worker_provider":"gcp","vm_inventory":"unavailable","durable_workers":2,"groups":[{"id":7,"inventory":"unavailable","durable_registrations":2}],"issues":[]},"last_complete":{"observed_at":"2026-12-19T00:58:00Z","physical_workers":3,"physical_target":3,"issue_count":1,"issues":[{"kind":"orphan_registration","runner_id":8}]},"last_complete_age_seconds":120}}`
+	var fleet map[string]any
+	if err := json.Unmarshal([]byte(fleetJSON), &fleet); err != nil {
+		t.Fatal(err)
+	}
+	reads := 0
+	read := func(_ context.Context, path string, _ url.Values) (map[string]any, error) {
+		reads++
+		if path != "/v1/fleet" {
+			t.Fatalf("unexpected controller request: %s", path)
+		}
+		return fleet, nil
+	}
+	auth := func(r *http.Request) (string, error) {
+		if r.Header.Get("Authorization") != "Bearer operator" {
+			return "", errors.New("identity required")
+		}
+		return "operator@example.com", nil
+	}
+	handler := NewOperatorOperations(nil, read, auth, "installation-project", "https://spotci.example", "", OperatorAccess{
+		Role: func(string) string { return "operator" },
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/doctor", nil)
+	anonymous := httptest.NewRecorder()
+	handler.ServeHTTP(anonymous, req)
+	if anonymous.Code != http.StatusUnauthorized || reads != 0 {
+		t.Fatalf("anonymous doctor accessed fleet: %d, reads=%d", anonymous.Code, reads)
+	}
+	get := func(path string) map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer operator")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		var result map[string]any
+		if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &result) != nil {
+			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+		return result
+	}
+	doctor := get("/v1/doctor")
+	whoami := get("/v1/whoami")
+	if !reflect.DeepEqual(doctor["runner_parity"], fleet["runner_parity"]) {
+		t.Fatalf("doctor modified or omitted runner parity: %#v", doctor["runner_parity"])
+	}
+	delete(doctor, "runner_parity")
+	if _, present := whoami["runner_parity"]; present || !reflect.DeepEqual(doctor, whoami) {
+		t.Fatalf("doctor identity differs from whoami: %#v, %#v", doctor, whoami)
+	}
+	if whoami["account"] != "operator@example.com" || whoami["project"] != "installation-project" ||
+		whoami["role"] != "operator" || whoami["installation_id"] != float64(123) ||
+		whoami["health"] != "degraded" || !reflect.DeepEqual(whoami["scopes"], []any{"spotci.read", "spotci.write"}) {
+		t.Fatalf("incorrect authenticated identity: %#v", whoami)
 	}
 }

@@ -106,12 +106,16 @@ func outputSchema(name string) map[string]any {
 		add("string", "account", "project", "role", "server_version", "health")
 		add("integer", "installation_id")
 		fields["scopes"] = arrayOf("string")
+		if name == "doctor" {
+			fields["runner_parity"] = runnerParitySchema()
+		}
 	case "fleet_summary":
 		add("string", "project", "health")
 		add("integer", "installation_id", "running", "queued")
 		add("object", "pool", "oldest_waiting")
 		fields["recent"] = arrayOf("object")
 		fields["attention"] = arrayOf("object")
+		fields["runner_parity"] = runnerParitySchema()
 	case "list_jobs":
 		fields["jobs"] = map[string]any{"type": "array", "items": jobSchema()}
 		add("string", "next_cursor")
@@ -371,4 +375,29 @@ func placementSchema() map[string]any {
 		fields[name] = schema("string")
 	}
 	return objectSchema(fields)
+}
+
+func runnerParitySchema() map[string]any {
+	group := map[string]any{"id": schema("integer"), "inventory": schema("string")}
+	for _, name := range []string{"durable_registrations", "github_registrations", "exact_matches", "offline", "busy"} {
+		group[name] = schema("integer")
+	}
+	issue := objectSchema(map[string]any{
+		"kind": schema("string"), "group_id": schema("integer"), "runner_id": schema("integer"),
+		"runner_name": schema("string"), "worker_id": schema("string"),
+	})
+	snapshot := map[string]any{
+		"observed_at": schema("string"), "worker_provider": schema("string"),
+		"vm_inventory": schema("string"), "container_inventory": schema("string"),
+		"groups": map[string]any{"type": "array", "items": objectSchema(group)},
+		"issues": map[string]any{"type": "array", "items": issue},
+	}
+	for _, name := range []string{"physical_workers", "physical_target", "pending_physical", "retiring_physical", "container_hosts", "durable_workers", "logical_slots", "pending_vm_requests", "pending_registrations", "retiring_registrations", "unclaimed_workers", "issue_count"} {
+		snapshot[name] = schema("integer")
+	}
+	return objectSchema(map[string]any{
+		"status": schema("string"), "attempted_at": schema("string"),
+		"current": objectSchema(snapshot), "last_complete": objectSchema(snapshot),
+		"last_complete_age_seconds": schema("integer"),
+	})
 }

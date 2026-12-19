@@ -28,7 +28,13 @@ func (r remoteReader) Read(ctx context.Context, path string, query url.Values) (
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"account": r.identity.Email, "project": r.project, "installation_id": fleet["installation_id"], "role": r.identity.Role, "scopes": strings.Fields(r.identity.Scope), "server_version": "0.6.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
+		result := map[string]any{"account": r.identity.Email, "project": r.project, "installation_id": fleet["installation_id"], "role": r.identity.Role, "scopes": strings.Fields(r.identity.Scope), "server_version": "0.6.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}
+		if path == "/v1/doctor" {
+			if parity, ok := fleet["runner_parity"]; ok {
+				result["runner_parity"] = parity
+			}
+		}
+		return result, nil
 	}
 	return r.api.Read(ctx, path, query)
 }
