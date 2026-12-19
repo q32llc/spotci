@@ -75,6 +75,7 @@ func TestC6GCPRecognizesCapacityErrorOnlyForUnprovisionedInstance(t *testing.T) 
 func TestSharedPoolContract(t *testing.T) {
 	target, next := 0, 0
 	members := map[string]string{}
+	const instancePrefix = "https://compute.googleapis.com/compute/v1/projects/project/zones/region-a/instances/worker-"
 	group := "https://compute.googleapis.com/compute/v1/projects/project/regions/region/instanceGroupManagers/pool"
 	client := &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {
 		var body string
@@ -84,20 +85,23 @@ func TestSharedPoolContract(t *testing.T) {
 		case group + "/listManagedInstances":
 			list := []map[string]string{}
 			for id, action := range members {
-				list = append(list, map[string]string{"id": id, "name": "worker-" + id, "instance": "https://example.invalid/worker-" + id, "currentAction": action})
+				list = append(list, map[string]string{"id": id, "name": "worker-" + id, "instance": instancePrefix + id, "currentAction": action})
 			}
 			raw, err := json.Marshal(map[string]any{"managedInstances": list})
 			if err != nil {
 				t.Fatal(err)
 			}
 			body = string(raw)
-		case group + "/deleteInstances":
+		case group + "/deleteInstances?requestId=" + req.URL.Query().Get("requestId"):
+			if req.URL.Query().Get("requestId") == "" {
+				t.Fatal("missing request ID")
+			}
 			var deletion struct{ Instances []string }
 			if err := json.NewDecoder(req.Body).Decode(&deletion); err != nil {
 				t.Fatal(err)
 			}
 			for _, url := range deletion.Instances {
-				id := strings.TrimPrefix(url, "https://example.invalid/worker-")
+				id := strings.TrimPrefix(url, instancePrefix)
 				if members[id] == "NONE" {
 					members[id] = "DELETING"
 					target--
@@ -105,7 +109,10 @@ func TestSharedPoolContract(t *testing.T) {
 			}
 			body = "{}"
 		default:
-			if strings.HasPrefix(req.URL.String(), group+"/resize?size=") {
+			if req.Method == http.MethodGet && strings.HasPrefix(req.URL.String(), instancePrefix) {
+				id := strings.TrimPrefix(req.URL.String(), instancePrefix)
+				body = fmt.Sprintf(`{"id":%q,"name":%q}`, id, "worker-"+id)
+			} else if strings.HasPrefix(req.URL.String(), group+"/resize?size=") {
 				var err error
 				target, err = strconv.Atoi(req.URL.Query().Get("size"))
 				if err != nil {

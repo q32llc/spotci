@@ -104,10 +104,6 @@ func (g *Provider) Resize(ctx context.Context, n int) error {
 	}
 	return jsonhttp.Request(ctx, g.http, http.MethodPost, g.group()+"/resize?size="+strconv.Itoa(n), nil, nil)
 }
-func (g *Provider) Delete(ctx context.Context, instance fleet.Instance) error {
-	return jsonhttp.Request(ctx, g.http, http.MethodPost, g.group()+"/deleteInstances", map[string]any{"instances": []string{instance.URL}}, nil)
-}
-
 func normalizeAction(action string) string {
 	switch action {
 	case "", "NONE":
