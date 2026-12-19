@@ -84,7 +84,7 @@ if (testConnection) {
       const data = await response.json();
       result.textContent = JSON.stringify(data, null, 2);
     } catch {
-      result.textContent = "Connection failed. Check your Google identity and installation.";
+      result.textContent = "Connection failed. Check your identity and installation.";
     } finally {
       testConnection.disabled = false;
     }

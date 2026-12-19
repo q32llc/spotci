@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/q32llc/spotci/internal/fleet"
+
 	"golang.org/x/sync/errgroup"
 )
 
@@ -31,12 +33,17 @@ func newSizeProvider(groups map[string]Provider, poolNames map[string]string, de
 	return &SizeProvider{groups: groups, poolNames: poolNames, defaultSize: defaultSize, hardLimit: hardLimit}, nil
 }
 
-func NewAdaptiveGCP(base *GCP, pools map[string]string, defaultSize string, hardLimit int) (*SizeProvider, error) {
+func NewAdaptiveProvider(factory fleet.PoolFactory, location string, pools map[string]string, defaultSize string, hardLimit int) (*SizeProvider, error) {
+	if factory == nil {
+		return nil, errors.New("pool factory is required")
+	}
 	groups := make(map[string]Provider, len(pools))
 	for size, pool := range pools {
-		clone := *base
-		clone.pool = pool
-		groups[size] = &clone
+		provider, err := factory(location, pool)
+		if err != nil {
+			return nil, fmt.Errorf("construct pool %q: %w", pool, err)
+		}
+		groups[size] = provider
 	}
 	return newSizeProvider(groups, pools, defaultSize, hardLimit)
 }

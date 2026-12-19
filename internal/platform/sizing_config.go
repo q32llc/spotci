@@ -3,6 +3,7 @@ package platform
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -21,15 +22,49 @@ var sizeCatalog = []sizing.Size{
 	{ID: "e2-standard-16", VCPU: 16, MemoryMiB: 65536, HourlyMicros: 321696 + 6610},
 }
 
+// WorkerShape describes an installation-approved execution shape independently
+// of its native cloud machine type. Pools map each shape to provider capacity.
+type WorkerShape struct {
+	ID            string `json:"id"`
+	VCPU          int    `json:"vcpu"`
+	MemoryMiB     int64  `json:"memory_mib"`
+	Architecture  string `json:"architecture"`
+	DiskGiB       int    `json:"disk_gib"`
+	ExecutionMode string `json:"execution_mode"`
+}
+
+func (c Config) shapeCatalog() []sizing.Size {
+	if len(c.WorkerShapes) == 0 {
+		if c.workerProvider() == "gcp" {
+			return sizeCatalog
+		}
+		return nil
+	}
+	shapes := make([]sizing.Size, 0, len(c.WorkerShapes))
+	for _, shape := range c.WorkerShapes {
+		shapes = append(shapes, sizing.Size{ID: shape.ID, VCPU: shape.VCPU, MemoryMiB: shape.MemoryMiB})
+	}
+	return shapes
+}
+
 func (c Config) sizingEnabled() bool { return len(c.SizePools) > 0 }
 func (c Config) sizeRate(source sizing.Size) (int64, string) {
+	if price, exists := c.SizePrices[source.ID]; exists {
+		if price.USDPerUnit != nil && *price.USDPerUnit > 0 && *price.USDPerUnit < float64(math.MaxInt64/3600)/1e6 {
+			hourly := int64(math.Round(*price.USDPerUnit * 1e6))
+			if hourly > 0 {
+				return hourly, fmt.Sprintf("%s (%s); total worker-hour estimate", price.Source, price.AsOf)
+			}
+		}
+		return 0, unknownRateSource
+	}
 	if rate, ok := c.SizeRates[source.ID]; ok {
 		if rate > 0 {
 			return rate, overrideRateSource
 		}
 		return 0, unknownRateSource
 	}
-	if c.Region == "us-central1" {
+	if c.workerProvider() == "gcp" && c.Region == "us-central1" && len(c.WorkerShapes) == 0 {
 		return source.HourlyMicros, iowaRateSource
 	}
 	return 0, unknownRateSource
@@ -39,7 +74,7 @@ func (c Config) sizingPolicy() sizing.Policy {
 	if p.MaxConcurrency == 0 {
 		p.MaxConcurrency = 2
 	}
-	for _, size := range sizeCatalog {
+	for _, size := range c.shapeCatalog() {
 		if _, ok := c.SizePools[size.ID]; !ok {
 			continue
 		}
@@ -49,7 +84,7 @@ func (c Config) sizingPolicy() sizing.Policy {
 	return p
 }
 func (c Config) shape(id string) (sizing.Size, string, bool) {
-	for _, size := range sizeCatalog {
+	for _, size := range c.shapeCatalog() {
 		if size.ID == id {
 			if _, ok := c.SizePools[id]; !ok {
 				return sizing.Size{}, "", false
@@ -63,13 +98,37 @@ func (c Config) shape(id string) (sizing.Size, string, bool) {
 }
 func validateSizingConfig(c Config) error {
 	if len(c.SizePools) == 0 {
-		if c.DefaultSize != "" || len(c.SizeRates) > 0 || c.PrewarmBudgetMicros > 0 {
+		if c.DefaultSize != "" || len(c.SizeRates) > 0 || len(c.SizePrices) > 0 || len(c.WorkerShapes) > 0 || c.PrewarmBudgetMicros > 0 {
 			return errors.New("configure SPOTCI_DEFAULT_SIZE and SPOTCI_SIZE_POOLS together")
 		}
 		return nil
 	}
 	if c.DefaultSize == "" || c.SizePools[c.DefaultSize] != c.Pool {
 		return errors.New("default size must use the installation's existing worker group")
+	}
+	declared := map[string]bool{}
+	for _, shape := range c.WorkerShapes {
+		if shape.ID == "" || declared[shape.ID] || shape.VCPU < 1 || shape.MemoryMiB < 1 || shape.DiskGiB < 1 || shape.Architecture == "" || shape.ExecutionMode != "disposable_vm" {
+			return errors.New("invalid or duplicate configured worker shape")
+		}
+		if shape.Architecture != c.WorkerShapes[0].Architecture || shape.DiskGiB != c.WorkerShapes[0].DiskGiB {
+			return errors.New("adaptive worker shapes must share architecture and boot disk capacity")
+		}
+		declared[shape.ID] = true
+	}
+	for size, price := range c.SizePrices {
+		if _, _, ok := c.shape(size); !ok || price.Unit != "worker-hour" || strings.TrimSpace(price.Source) == "" {
+			return errors.New("configured size prices require a known shape, source and worker-hour unit")
+		}
+		if _, err := time.Parse(time.DateOnly, price.AsOf); err != nil {
+			return errors.New("configured size prices require a rate date")
+		}
+		if price.USDPerUnit == nil || *price.USDPerUnit < 0 || *price.USDPerUnit >= float64(math.MaxInt64/3600)/1e6 || math.IsNaN(*price.USDPerUnit) {
+			return errors.New("invalid configured worker-hour price")
+		}
+		if _, exists := c.SizeRates[size]; exists {
+			return errors.New("configure either sourced or legacy rate per shape")
+		}
 	}
 	seen := map[string]bool{}
 	for size, pool := range c.SizePools {

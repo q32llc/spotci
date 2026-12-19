@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/q32llc/spotci/internal/fleet"
+
 	"github.com/q32llc/spotci/internal/placement"
 )
 
@@ -18,14 +20,19 @@ type RegionalProvider struct {
 	pools     map[string]placement.Pool
 }
 
-func NewRegionalGCP(base *GCP, cfg Config) (*RegionalProvider, error) {
+func NewRegionalProvider(factory fleet.PoolFactory, cfg Config) (*RegionalProvider, error) {
+	if factory == nil {
+		return nil, errors.New("pool factory is required")
+	}
 	config := cfg.placementConfig()
 	groups := map[string]Provider{}
 	names := map[string]string{}
 	for _, pool := range config.Pools {
-		clone := *base
-		clone.region, clone.pool = pool.Location, pool.ID
-		groups[pool.ID] = &clone
+		provider, err := factory(pool.Location, pool.ID)
+		if err != nil {
+			return nil, fmt.Errorf("construct pool %q: %w", pool.ID, err)
+		}
+		groups[pool.ID] = provider
 		names[pool.ID] = pool.ID
 	}
 	return newRegionalProvider(groups, names, cfg.SizePools[cfg.DefaultSize], config)
@@ -131,7 +138,7 @@ func (c Config) placementConfig() placement.Config {
 		}
 		sort.Strings(sizes)
 		for _, size := range sizes {
-			result.Pools = append(result.Pools, placement.Pool{ID: pools[size], Location: region, Provider: "gcp", Size: size, Limit: hard})
+			result.Pools = append(result.Pools, placement.Pool{ID: pools[size], Location: region, Provider: c.workerProvider(), Size: size, Limit: hard})
 		}
 	}
 	add(c.Region, c.SizePools, c.PrimaryRegionLimit)

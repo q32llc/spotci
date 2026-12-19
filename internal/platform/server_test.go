@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/q32llc/spotci/internal/contract"
+	"github.com/q32llc/spotci/internal/identity"
 )
 
 type fakeProvider struct {
@@ -78,8 +79,8 @@ func fixture() (*Server, *fakeProvider, *fakeGitHub, *fakeDispatcher) {
 	d := &fakeDispatcher{}
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	cfg := Config{Mode: "webhook", Project: "project", Org: "team", Repository: "team/private", InstallationID: 123, ControllerURL: "https://controller.example", TaskSA: "tasks@example", WorkerSA: "worker@example", APISA: "api@example"}
-	s := &Server{cfg: cfg, store: NewMemoryStore(), provider: p, github: g, dispatcher: d, webhookSecret: []byte("test-secret"), now: func() time.Time { now = now.Add(time.Second); return now }, verify: func(_ context.Context, token, _ string) (identity, error) {
-		return identity{Email: token, Project: "project", InstanceID: "11", InstanceName: "vm-11"}, nil
+	s := &Server{cfg: cfg, store: NewMemoryStore(), provider: p, github: g, dispatcher: d, webhookSecret: []byte("test-secret"), now: func() time.Time { now = now.Add(time.Second); return now }, verify: func(r *http.Request, _ string) (identity.Claims, error) {
+		return identity.Claims{Principal: r.Header.Get("X-SpotCI-Identity"), Account: "project", InstanceID: "11", InstanceName: "vm-11"}, nil
 	}}
 	return s, p, g, d
 }

@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -38,23 +37,20 @@ func localSlot(identity contract.ContainerIdentity) executor.Identity {
 func (h *sharedHost) event(ctx context.Context, event contract.ContainerEvent) (contract.ContainerResponse, error) {
 	var response contract.ContainerResponse
 	s := h.supervisor
-	event.InstanceID = s.instanceID
-	event.InstanceName = s.instanceName
-	token, err := s.metadata(ctx, "instance/service-accounts/default/identity?format=full&audience="+url.QueryEscape(s.controllerURL))
-	if err != nil {
-		return response, err
-	}
+	event.InstanceID = s.identity.InstanceID
+	event.InstanceName = s.identity.InstanceName
 	data, err := json.Marshal(event)
 	if err != nil {
 		return response, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controllerURL+contract.ContainerWorkerPath, bytes.NewReader(data))
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, s.identity.ControllerURL+contract.ContainerWorkerPath, bytes.NewReader(data))
 	if err != nil {
 		return response, err
 	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("X-SpotCI-Identity", token)
 	request.Header.Set("Content-Type", "application/json")
+	if err = s.boot.Authorize(ctx, request); err != nil {
+		return response, err
+	}
 	result, err := s.client.Do(request)
 	if err != nil {
 		return response, err
@@ -158,7 +154,7 @@ func (h *sharedHost) recover(ctx context.Context) error {
 			return err
 		}
 		var handle executor.Handle
-		if json.Unmarshal(raw, &handle) != nil || handle.Identity.HostID != h.supervisor.instanceID || h.path(handle.Identity) != filepath.Join(h.journal, entry.Name()) {
+		if json.Unmarshal(raw, &handle) != nil || handle.Identity.HostID != h.supervisor.identity.InstanceID || h.path(handle.Identity) != filepath.Join(h.journal, entry.Name()) {
 			return errors.New("invalid container slot journal")
 		}
 		h.slots[handle.Identity.Key()] = handle
@@ -272,7 +268,7 @@ finish:
 }
 
 func (s *supervisor) runSharedHost(ctx context.Context) error {
-	runtime, err := executor.NewDocker(s.instanceID)
+	runtime, err := executor.NewDocker(s.identity.InstanceID)
 	if err != nil {
 		return err
 	}
@@ -294,7 +290,7 @@ func (s *supervisor) runSharedHost(ctx context.Context) error {
 		response, err := host.event(ctx, contract.ContainerEvent{Kind: "poll", KnownSlots: host.inventory()})
 		if err == nil && response.Action == "run" && response.Assignment != nil && response.JIT != "" {
 			identity := localSlot(response.Assignment.Identity)
-			if identity.HostID != s.instanceID || identity.Generation == 0 {
+			if identity.HostID != s.identity.InstanceID || identity.Generation == 0 {
 				return errors.New("controller returned invalid container generation")
 			}
 			handle := executor.Handle{Identity: identity}

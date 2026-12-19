@@ -34,6 +34,9 @@ def fingerprint(key):
 
 
 def validate(manifest):
+    if manifest.get("provider") == "aws":
+        from aws_release import validate_aws
+        return validate_aws(manifest)
     if manifest['schema'] != 1 or not re.fullmatch(r'[a-f0-9]{40}', manifest['revision']):
         raise ValueError('Unsupported release manifest')
     if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:-[a-zA-Z0-9.-]+)?', manifest['version']):
@@ -165,6 +168,17 @@ def apply_release(args, bundle):
     if args.command == 'verify':
         print(json.dumps(manifest, indent=2))
         return
+    if manifest.get('provider') == 'aws':
+        if args.command not in ('extract', 'extract-aws'):
+            raise ValueError('Use spotci install, upgrade, rollback or uninstall --provider aws')
+        destination = Path(args.destination).resolve()
+        if destination.exists() and any(destination.iterdir()):
+            raise ValueError('Choose a new empty release directory')
+        destination.mkdir(parents=True, exist_ok=True)
+        extract(bundle, destination)
+        return
+    if args.command == 'extract-aws':
+        raise ValueError('Select an AWS release bundle')
     if not re.fullmatch(r'[a-z][a-z0-9-]{4,28}[a-z0-9]', args.project):
         raise ValueError('Specify the intended Google Cloud project ID')
     destination = Path(args.destination).resolve()
@@ -191,6 +205,13 @@ def main():
     pack.add_argument('--revision', default='HEAD')
     pack.add_argument('--container-host-image')
     pack.add_argument('--container-host-image-id')
+    aws_pack = commands.add_parser('pack-aws')
+    for argument in ('output', 'version', 'signing-key'):
+        aws_pack.add_argument('--' + argument, required=True)
+    aws_pack.add_argument('--revision', default='HEAD')
+    aws_extract = commands.add_parser('extract-aws')
+    for argument in ('bundle', 'public-key', 'fingerprint', 'destination'):
+        aws_extract.add_argument('--' + argument, required=True)
     for command in ('verify', 'extract', 'install', 'upgrade', 'rollback', 'uninstall'):
         sub = commands.add_parser(command)
         for argument in ('bundle', 'public-key', 'fingerprint'):
@@ -203,6 +224,9 @@ def main():
     args = parser.parse_args()
     if args.command == 'pack':
         package(args)
+    elif args.command == 'pack-aws':
+        from aws_release import package_aws
+        package_aws(args)
     else:
         install(args)
 

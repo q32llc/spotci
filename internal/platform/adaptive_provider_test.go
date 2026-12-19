@@ -21,7 +21,12 @@ func TestSizeProviderPreservesGroupsAndCap(t *testing.T) {
 	ctx := context.Background()
 	small := &sizeGroup{target: 1, instances: []Instance{{ID: "a"}}}
 	large := &sizeGroup{}
-	p, err := newSizeProvider(map[string]Provider{"small": small, "large": large}, map[string]string{"small": "pool-small", "large": "pool-large"}, "small", 2)
+	p, err := NewAdaptiveProvider(func(location, pool string) (Provider, error) {
+		if location != "region" {
+			t.Fatalf("unexpected location %q", location)
+		}
+		return map[string]Provider{"pool-small": small, "pool-large": large}[pool], nil
+	}, "region", map[string]string{"small": "pool-small", "large": "pool-large"}, "small", 2)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -9,6 +9,9 @@ mapfile -t ranges < <(awk -F: '$1=="spotci-runner" {print $2 "-" ($2+$3-1)}' /et
 for owner in "$uid" "${ranges[@]}"; do
     iptables -w -C OUTPUT -d 169.254.0.0/16 -m owner --uid-owner "$owner" -j REJECT 2>/dev/null ||
         iptables -w -I OUTPUT 1 -d 169.254.0.0/16 -m owner --uid-owner "$owner" -j REJECT
-    ip6tables -w -C OUTPUT -d fd20:ce::254/128 -m owner --uid-owner "$owner" -j REJECT 2>/dev/null ||
-        ip6tables -w -I OUTPUT 1 -d fd20:ce::254/128 -m owner --uid-owner "$owner" -j REJECT
+    # Deny both GCE and EC2 IPv6 metadata endpoints.
+    for metadata_ipv6 in fd20:ce::254/128 fd00:ec2::254/128; do
+        ip6tables -w -C OUTPUT -d "$metadata_ipv6" -m owner --uid-owner "$owner" -j REJECT 2>/dev/null ||
+            ip6tables -w -I OUTPUT 1 -d "$metadata_ipv6" -m owner --uid-owner "$owner" -j REJECT
+    done
 done

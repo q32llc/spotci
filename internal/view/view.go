@@ -34,6 +34,7 @@ type page struct {
 	Connect                                    bool
 	Origin                                     string
 	MCPURL                                     string
+	LocalCommand                               string
 	History                                    map[string]any
 	Filters                                    url.Values
 	NextPage                                   string
@@ -104,7 +105,7 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		account, err := auth(r)
 		if err != nil {
-			http.Error(w, "Google identity required", http.StatusUnauthorized)
+			http.Error(w, "Sign in required", http.StatusUnauthorized)
 			return
 		}
 		p := page{Account: account, Project: project, Origin: origin, Role: access.role(account)}
@@ -122,7 +123,7 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 	loadJob := func(r *http.Request) (contract.Job, string, int, string) {
 		account, err := auth(r)
 		if err != nil {
-			return contract.Job{}, "", http.StatusUnauthorized, "Google identity required"
+			return contract.Job{}, "", http.StatusUnauthorized, "Sign in required"
 		}
 		id, err := jobID(r)
 		if err != nil || id <= 0 {
@@ -143,7 +144,7 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 	}
 	mux.HandleFunc("GET /lookup", func(w http.ResponseWriter, r *http.Request) {
 		if _, err := auth(r); err != nil {
-			http.Error(w, "Google identity required", http.StatusUnauthorized)
+			http.Error(w, "Sign in required", http.StatusUnauthorized)
 			return
 		}
 		id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
@@ -192,19 +193,19 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 		mux.HandleFunc("GET /connect", func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)
 			if err != nil {
-				http.Error(w, "Google identity required", 401)
+				http.Error(w, "Sign in required", 401)
 				return
 			}
 			target := origin
 			if target == "" {
 				target = "https://" + r.Host
 			}
-			render(w, page{Account: account, Project: project, Connect: true, Origin: target, MCPURL: remoteURL}, 200)
+			render(w, page{Account: account, Project: project, Connect: true, Origin: target, MCPURL: remoteURL, LocalCommand: access.LocalCommand}, 200)
 		})
 		mux.HandleFunc("GET /history", func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)
 			if err != nil {
-				http.Error(w, "Google identity required", 401)
+				http.Error(w, "Sign in required", 401)
 				return
 			}
 			history, err := read(r.Context(), "/v1/jobs", r.URL.Query())
@@ -225,7 +226,7 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 			mux.HandleFunc("GET "+pattern, func(w http.ResponseWriter, r *http.Request) {
 				account, err := auth(r)
 				if err != nil {
-					http.Error(w, "Google identity required", 401)
+					http.Error(w, "Sign in required", 401)
 					return
 				}
 				var data map[string]any
@@ -258,7 +259,7 @@ func newOperatorOperations(load Loader, read Reader, auth Authorizer, project, o
 		if expected := r.Header.Get("X-SpotCI-Expected-Account"); expected != "" && strings.HasPrefix(r.URL.Path, "/v1/") {
 			account, err := auth(r)
 			if err != nil {
-				http.Error(w, "Google identity required", 401)
+				http.Error(w, "Sign in required", 401)
 				return
 			}
 			if !strings.EqualFold(account, expected) {

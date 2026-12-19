@@ -1,0 +1,42 @@
+name: AWS verification
+run-name: AWS verification (${{ inputs.request_id }})
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: Verification request ID
+        required: true
+        type: string
+      hold_seconds:
+        description: Duration of the first attempt
+        required: true
+        type: number
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: Verify SpotCI worker
+    runs-on: [self-hosted, spotci]
+    timeout-minutes: 20
+    steps:
+      - name: Verify disposable Linux worker
+        shell: bash
+        env:
+          HOLD_SECONDS: ${{ inputs.hold_seconds }}
+        run: |
+          set -euo pipefail
+          test "${RUNNER_OS}" = Linux
+          test "${RUNNER_ARCH}" = X64
+          [[ "${RUNNER_NAME}" == spotci-i-*-1 ]]
+          [[ "${HOLD_SECONDS}" =~ ^[0-9]+$ ]]
+          (( HOLD_SECONDS <= 900 ))
+          if curl --fail --silent --max-time 2 -X PUT \
+              -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' \
+              http://169.254.169.254/latest/api/token >/dev/null 2>&1; then
+            echo 'Job can access EC2 instance metadata' >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_RUN_ATTEMPT}" == 1 ]]; then
+            sleep "${HOLD_SECONDS}"
+          fi
+          printf 'SpotCI worker verified\n'

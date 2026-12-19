@@ -34,8 +34,15 @@ type operationRecord struct {
 }
 
 func (s *Server) operator(r *http.Request) (string, error) {
-	if err := s.authorizeRead(r); err != nil {
+	id, err := s.authorize(r, s.cfg.APISA, s.cfg.MCPSA, s.cfg.OperatorPrincipal)
+	if err != nil {
 		return "", errDenied
+	}
+	if s.cfg.OperatorPrincipal != "" && id.Principal == s.cfg.OperatorPrincipal {
+		if id.Subject != "" {
+			return id.Subject, nil
+		}
+		return id.Principal, nil
 	}
 	actor := strings.ToLower(strings.TrimSpace(r.Header.Get(contract.ActorHeader)))
 	if !contract.EmailAllowed(s.cfg.OperatorEmail, actor) || !slices.Contains(strings.Fields(r.Header.Get(contract.ScopeHeader)), contract.WriteScope) {
@@ -458,6 +465,7 @@ func (s *Server) commitOperation(ctx context.Context, actor string, req contract
 			}
 			out = rec.Operation
 			newCommit = true
+			st.requestDispatch()
 			return saveOperation(j, rec)
 		})
 	}
@@ -481,7 +489,7 @@ func (s *Server) commitOperation(ctx context.Context, actor string, req contract
 		}
 	}
 	if err == nil && newCommit && s.dispatcher != nil {
-		if dispatchErr := s.dispatcher.Dispatch(ctx); dispatchErr != nil {
+		if dispatchErr := s.dispatchPending(ctx); dispatchErr != nil {
 			slog.Warn("operation persisted; reconciliation dispatch failed", "error", dispatchErr)
 		}
 	}

@@ -1,8 +1,8 @@
 # Connect a SpotCI agent
 
-Open **Connect agent** in your installation's console and copy its generated URL or client configuration. For a remote client that supports Streamable HTTP and MCP OAuth, add that URL as an MCP server and sign in with your authorized Google account.
+Open **Connect agent** in your installation's console and copy its generated URL or client configuration. For a remote client that supports Streamable HTTP and MCP OAuth, add that URL as an MCP server and sign in with your authorized installation identity.
 
-For a local client, first sign in with gcloud, then create an installation profile in your config directory (usually ~/.config/spotci/profiles/dev.json).
+For a local Google Cloud client, first sign in with gcloud, then create an installation profile in your config directory (usually ~/.config/spotci/profiles/dev.json).
 
 ```json
 {"url":"https://ci.example.org","account":"you@example.org"}
@@ -29,11 +29,23 @@ For Codex CLI:
 codex mcp add spotci -- spotci mcp serve --stdio --profile dev
 ```
 
+For an AWS installation, authenticate your AWS CLI with the authorized role
+or profile. Use the controller URL and region printed by the installer.
+
+```sh
+spotci whoami --provider aws --url https://CONTROLLER_ENDPOINT --aws-region us-east-1 --aws-profile dev
+spotci doctor --provider aws --url https://CONTROLLER_ENDPOINT --aws-region us-east-1 --aws-profile dev
+codex mcp add spotci -- spotci mcp serve --stdio --provider aws --url https://CONTROLLER_ENDPOINT --aws-region us-east-1 --aws-profile dev
+```
+
+Add `--aws-role ROLE_ARN` when your AWS profile needs to assume the dedicated
+SpotCI operator role. See the [AWS installation guide](../aws-install.md).
+
 Ask “Why is my oldest job waiting?” The agent should identify the same waiting job as the console Overview and `spotci jobs explain --profile dev`. A failed identity check requires selecting the correct profile or signing in again. Stale observations and missing lifecycle events must be reported explicitly.
 
 ## Confirm operator actions
 
-Remote agents start with read access. An operator can reconnect with the `spotci.write` scope and Google consent for changes. Viewers can inspect queue and audit history.
+Remote agents use the read and write permissions of the selected identity. An operator can reconnect with the `spotci.write` scope and the installation's consent flow for changes. Viewers can inspect queue and audit history.
 
 A temporary limit increase can be previewed and then confirmed from the console or CLI. For example, with an authorized operator profile and the appropriate pool:
 

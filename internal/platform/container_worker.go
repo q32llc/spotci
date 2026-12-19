@@ -75,7 +75,7 @@ func (s *Server) containerHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	identity, err := s.authorize(r, s.cfg.Containers.ServiceAccount)
-	if err != nil || identity.Project != s.cfg.Project || identity.InstanceID == "" || identity.InstanceName == "" {
+	if err != nil || identity.Account != s.cfg.Project || identity.InstanceID == "" || identity.InstanceName == "" {
 		fail(w, 403, "container host identity denied")
 		return
 	}
@@ -386,11 +386,12 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 			delete(st.ContainerRegistrations, identity.Key())
 			delete(st.ContainerLedger.Slots, identity.Key())
 			delete(st.ContainerLedger.Jobs, identity.JobKey)
+			st.requestDispatch()
 			return j.Put(job)
 		})
 	}
 	if err == nil && remove != "" {
-		_ = s.dispatcher.Dispatch(ctx)
+		_ = s.dispatchPending(ctx)
 	}
 	return out, err
 }
@@ -595,7 +596,7 @@ func (s *Server) reconcileContainerHost(ctx context.Context) error {
 					return s.containerProvider.Resize(ctx, 0)
 				}
 				instance := observed.Instances[0]
-				if now.Sub(seen[instance.ID]) > 5*time.Minute && (instance.Action == "NONE" || instance.Action == "") {
+				if now.Sub(seen[instance.ID]) > 5*time.Minute && instance.Settled() {
 					return s.containerProvider.Delete(ctx, instance)
 				}
 			}
@@ -613,7 +614,7 @@ func (s *Server) reconcileContainerHost(ctx context.Context) error {
 		return s.containerProvider.Resize(ctx, 0)
 	}
 	instance := observed.Instances[0]
-	if instance.Action == "NONE" || instance.Action == "" {
+	if instance.Settled() {
 		return s.containerProvider.Delete(ctx, instance)
 	}
 	return nil

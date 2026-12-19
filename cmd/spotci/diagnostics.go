@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"time"
 
 	"github.com/q32llc/spotci/internal/contract"
@@ -30,7 +31,11 @@ func (a diagnosticAPI) ReadJob(ctx context.Context, scope diagnostics.Scope) (co
 	}
 	installation, ok := identity["installation_id"].(json.Number)
 	installationID, parseErr := installation.Int64()
-	if !ok || parseErr != nil || installationID != scope.InstallationID || identity["project"] != scope.Project || scope.Pool != "spotci-workers" {
+	pool, _ := identity["pool"].(string)
+	if pool == "" && scope.Provider != "aws" {
+		pool = "spotci-workers"
+	}
+	if !ok || parseErr != nil || installationID != scope.InstallationID || identity["project"] != scope.Project || scope.Pool != pool {
 		return contract.Job{}, errors.New("API installation does not match selected project and installation ID")
 	}
 	return a.api.Get(ctx, scope.JobID)
@@ -48,20 +53,33 @@ func diagnosticCommand(args []string, out io.Writer) error {
 	var excluded exclusions
 	flags.Var(&excluded, "exclude", "exclude a file by archive path; repeat as needed")
 	scope := diagnostics.Scope{}
-	flags.StringVar(&scope.Project, "project", "", "explicit Google Cloud project")
+	flags.StringVar(&scope.Project, "project", "", "explicit cloud project or AWS account")
+	flags.StringVar(&scope.Provider, "provider", os.Getenv("SPOTCI_PROVIDER"), "installation provider")
 	flags.Int64Var(&scope.InstallationID, "installation-id", 0, "explicit GitHub installation ID")
 	flags.StringVar(&scope.Repository, "repository", "", "selected owner/repository")
 	flags.StringVar(&scope.Pool, "pool", "spotci-workers", "installation pool")
 	flags.Int64Var(&scope.JobID, "job", 0, "selected job ID")
 	since := flags.String("since", "", "beginning of RFC3339 time interval")
 	until := flags.String("until", "", "end of RFC3339 time interval")
-	source := flags.String("source", "datastore", "datastore or api")
+	source := flags.String("source", "", "datastore, dynamodb or api")
+	table := flags.String("aws-table", os.Getenv("SPOTCI_AWS_STATE_TABLE"), "explicit DynamoDB state table")
 	cfg := config{}
+	flags.StringVar(&cfg.awsProfile, "aws-profile", os.Getenv("AWS_PROFILE"), "AWS credential profile")
+	flags.StringVar(&cfg.awsRole, "aws-role", os.Getenv("SPOTCI_AWS_OPERATOR_ROLE"), "AWS operator role for API access")
+	flags.StringVar(&cfg.awsRegion, "aws-region", os.Getenv("AWS_REGION"), "AWS region")
 	flags.StringVar(&cfg.url, "url", "", "explicit installation origin")
 	flags.StringVar(&cfg.account, "account", "", "Google identity")
 	flags.StringVar(&cfg.authFile, "auth-file", "", "operator credentials file")
 	if err := flags.Parse(args[1:]); err != nil {
 		return err
+	}
+	cfg.provider = scope.Provider
+	if *source == "" {
+		if scope.Provider == "aws" {
+			*source = "dynamodb"
+		} else {
+			*source = "datastore"
+		}
 	}
 	if flags.NArg() != 0 {
 		return errors.New("unexpected diagnostic arguments")
@@ -96,12 +114,20 @@ func diagnosticCommand(args []string, out io.Writer) error {
 			return errors.New("datastore diagnostics use Google Application Default Credentials; API identity flags require --source api")
 		}
 		if *source == "api" {
-			api, err := jobclient.New(cfg.url, cfg.token)
+			api, err := cfg.api(context.Background())
 			if err != nil {
 				return err
 			}
-			api.ExpectAccount(cfg.account)
 			reader = diagnosticAPI{api: api}
+		} else if *source == "dynamodb" {
+			if scope.Provider != "aws" || *table == "" {
+				return errors.New("DynamoDB diagnostics require --provider aws and --aws-table")
+			}
+			direct, err := cfg.dynamoDiagnostics(context.Background(), scope, *table)
+			if err != nil {
+				return err
+			}
+			reader = direct
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()

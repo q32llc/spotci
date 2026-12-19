@@ -26,9 +26,12 @@ const maxEntry = 2 << 20
 var projectPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{4,28}[a-z0-9]$`)
 var repoPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 var poolPattern = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+var awsAccountPattern = regexp.MustCompile(`^[0-9]{12}$`)
+var awsInstancePattern = regexp.MustCompile(`^i-(?:[0-9a-f]{8}|[0-9a-f]{17})$`)
 var numericPattern = regexp.MustCompile(`^[0-9]{1,25}$`)
 
 type Scope struct {
+	Provider       string    `json:"provider,omitempty"`
 	Project        string    `json:"project"`
 	InstallationID int64     `json:"installation_id"`
 	Repository     string    `json:"repository"`
@@ -39,7 +42,13 @@ type Scope struct {
 }
 
 func (s Scope) validate() error {
-	if !projectPattern.MatchString(s.Project) || !repoPattern.MatchString(s.Repository) || len(s.Repository) > 200 ||
+	accountValid := projectPattern.MatchString(s.Project)
+	if s.Provider == "aws" {
+		accountValid = awsAccountPattern.MatchString(s.Project)
+	} else if s.Provider != "" && s.Provider != "gcp" {
+		return errors.New("unsupported diagnostic provider")
+	}
+	if !accountValid || !repoPattern.MatchString(s.Repository) || len(s.Repository) > 200 ||
 		!poolPattern.MatchString(s.Pool) || s.InstallationID <= 0 || s.JobID <= 0 {
 		return errors.New("explicit project, installation ID, repository, pool and job ID required")
 	}
@@ -119,11 +128,21 @@ func safeTimeline(events []contract.Event, scope Scope) []contract.Event {
 
 func jsonBytes(value any) ([]byte, error) { return json.MarshalIndent(value, "", "  ") }
 
+func validSource(scope Scope, source string) bool {
+	if source == "api" {
+		return true
+	}
+	if scope.Provider == "aws" {
+		return source == "dynamodb"
+	}
+	return source == "datastore"
+}
+
 func Collect(ctx context.Context, reader Reader, scope Scope, source, destination string, exclusions []string) (Inspection, error) {
 	if err := scope.validate(); err != nil {
 		return Inspection{}, err
 	}
-	if source != "datastore" && source != "api" {
+	if !validSource(scope, source) {
 		return Inspection{}, errors.New("invalid diagnostic source")
 	}
 	job, err := reader.ReadJob(ctx, scope)
@@ -141,7 +160,7 @@ func Collect(ctx context.Context, reader Reader, scope Scope, source, destinatio
 		Status:     known(job.Status, "queued", "in_progress", "completed", "waiting", "requested", "pending"),
 		Conclusion: known(job.Conclusion, "", "success", "failure", "cancelled", "skipped", "timed_out", "action_required", "neutral", "stale", "startup_failure"),
 		RunnerID:   job.RunnerID, Generation: job.Generation}
-	if numericPattern.MatchString(job.InstanceID) {
+	if (scope.Provider == "aws" && awsInstancePattern.MatchString(job.InstanceID)) || (scope.Provider != "aws" && numericPattern.MatchString(job.InstanceID)) {
 		summary.InstanceID = job.InstanceID
 	}
 	jobData, err := jsonBytes(summary)
@@ -281,7 +300,7 @@ func inspect(raw []byte) (Inspection, error) {
 		entries[file.Name] = contents
 	}
 	var manifest Manifest
-	if json.Unmarshal(entries["manifest.json"], &manifest) != nil || manifest.SchemaVersion != 1 || manifest.Scope.validate() != nil || (manifest.Source != "datastore" && manifest.Source != "api") || manifest.CreatedAt.IsZero() {
+	if json.Unmarshal(entries["manifest.json"], &manifest) != nil || manifest.SchemaVersion != 1 || manifest.Scope.validate() != nil || !validSource(manifest.Scope, manifest.Source) || manifest.CreatedAt.IsZero() {
 		return Inspection{}, errors.New("invalid diagnostic manifest")
 	}
 	delete(entries, "manifest.json")

@@ -5,6 +5,7 @@ After=network-online.target
 
 [Service]
 Type=simple
+EnvironmentFile=-/etc/spotci/worker.env
 ExecStartPre=/usr/local/sbin/spotci-worker-isolate
 ExecStart=/usr/local/sbin/spotci-supervisor
 Restart=no

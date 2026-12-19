@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/q32llc/spotci/internal/contract"
+	gcpboot "github.com/q32llc/spotci/internal/providers/gcp/boot"
+	"github.com/q32llc/spotci/internal/worker"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -59,9 +61,10 @@ func fakeSupervisor(t *testing.T, claimStatus int, claimResponse contract.Worker
 		return rec.Result(), nil
 	})}
 	s := &supervisor{
-		client: client, controllerURL: "https://controller.example",
-		metadataBase: "http://metadata.example/", instanceID: "123", instanceName: "vm-1",
-		journal: filepath.Join(t.TempDir(), "claim"),
+		client:   client,
+		boot:     gcpboot.New(client, "http://metadata.example/"),
+		identity: worker.Identity{ControllerURL: "https://controller.example", InstanceID: "123", InstanceName: "vm-1", Generation: 1},
+		journal:  filepath.Join(t.TempDir(), "claim"),
 		launch: func(ctx context.Context, jit string) error {
 			if jit != "jit-token" {
 				t.Error("incorrect JIT configuration")
@@ -109,5 +112,61 @@ func TestWrongGenerationNeverLaunches(t *testing.T) {
 	}
 	if *launches != 0 {
 		t.Fatal("runner started for wrong generation")
+	}
+}
+
+// An alternate provider changes both instance identity and request proof while
+// exercising the same single-use supervisor entry points.
+type alternateBoot struct{}
+
+func (alternateBoot) Discover(context.Context) (worker.Identity, error) {
+	return worker.Identity{InstanceID: "i-7f2a", InstanceName: "runner/i-7f2a", ControllerURL: "https://controller.example/prod", Generation: 7}, nil
+}
+
+func (alternateBoot) Authorize(_ context.Context, req *http.Request) error {
+	req.Header.Set("X-Test-Provider-Proof", "signed-request")
+	return nil
+}
+
+func (alternateBoot) WatchInterruption(ctx context.Context, _ func()) { <-ctx.Done() }
+
+func TestAlternateProviderLifecycle(t *testing.T) {
+	var events []string
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/prod"+contract.WorkerPath || req.Header.Get("X-Test-Provider-Proof") != "signed-request" {
+			t.Errorf("incorrect authenticated request: %s", req.URL.Path)
+		}
+		var event contract.WorkerEvent
+		if err := json.NewDecoder(req.Body).Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event.InstanceID != "i-7f2a" || event.InstanceName != "runner/i-7f2a" || event.Generation != 7 {
+			t.Errorf("incorrect alternate identity: %+v", event)
+		}
+		events = append(events, event.Kind)
+		response := contract.WorkerResponse{Generation: 7, Action: "wait"}
+		if event.Kind == "claim" {
+			response.Action, response.JIT, response.RunnerName = "run", "jit-config", "runner-seven"
+		}
+		rec := httptest.NewRecorder()
+		json.NewEncoder(rec).Encode(response)
+		return rec.Result(), nil
+	})}
+	launches := 0
+	s := supervisor{client: client, boot: alternateBoot{}, journal: filepath.Join(t.TempDir(), "claim"), launch: func(_ context.Context, jit string) error {
+		if jit != "jit-config" {
+			t.Error("invalid JIT config")
+		}
+		launches++
+		return nil
+	}}
+	if err := s.identify(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if launches != 1 || !reflect.DeepEqual(events, []string{"boot", "claim", "exit"}) {
+		t.Fatalf("unexpected lifecycle: launches=%d events=%v", launches, events)
 	}
 }

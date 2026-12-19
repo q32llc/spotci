@@ -244,7 +244,7 @@ func (s *Server) explain(job contract.Job, v poolView, now time.Time) contract.E
 }
 
 func (s *Server) authorizeRead(r *http.Request) error {
-	_, err := s.authorize(r, s.cfg.APISA, s.cfg.MCPSA)
+	_, err := s.authorize(r, s.cfg.APISA, s.cfg.MCPSA, s.cfg.OperatorPrincipal)
 	return err
 }
 

@@ -15,9 +15,10 @@ import (
 
 // OperatorAccess binds server-verified account and scope to controller calls.
 type OperatorAccess struct {
-	Role  func(account string) string
-	Read  func(context.Context, string, string, url.Values) (map[string]any, error)
-	Write func(context.Context, string, string, any) (map[string]any, error)
+	LocalCommand string
+	Role         func(account string) string
+	Read         func(context.Context, string, string, url.Values) (map[string]any, error)
+	Write        func(context.Context, string, string, any) (map[string]any, error)
 }
 
 func (a OperatorAccess) role(account string) string {
@@ -53,7 +54,7 @@ func registerOperations(mux *http.ServeMux, auth Authorizer, access OperatorAcce
 		mux.HandleFunc("GET "+route, func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)
 			if err != nil {
-				http.Error(w, "Google identity required", 401)
+				http.Error(w, "Sign in required", 401)
 				return
 			}
 			result, err := access.Read(r.Context(), account, r.URL.Path, r.URL.Query())
@@ -69,7 +70,7 @@ func registerOperations(mux *http.ServeMux, auth Authorizer, access OperatorAcce
 		mux.HandleFunc("POST "+route, func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)
 			if err != nil {
-				http.Error(w, "Google identity required", 401)
+				http.Error(w, "Sign in required", 401)
 				return
 			}
 			if access.role(account) != "operator" {
@@ -113,7 +114,7 @@ func registerOperations(mux *http.ServeMux, auth Authorizer, access OperatorAcce
 	mux.HandleFunc("GET /operate", func(w http.ResponseWriter, r *http.Request) {
 		account, err := auth(r)
 		if err != nil {
-			http.Error(w, "Google identity required", 401)
+			http.Error(w, "Sign in required", 401)
 			return
 		}
 		p := page{Account: account, Project: project, Operate: true, Role: access.role(account), OperationKind: r.URL.Query().Get("kind"), OperationTarget: r.URL.Query().Get("target"), Generation: r.URL.Query().Get("generation")}
@@ -132,7 +133,7 @@ func registerOperations(mux *http.ServeMux, auth Authorizer, access OperatorAcce
 	mux.HandleFunc("GET /operations/{id}", func(w http.ResponseWriter, r *http.Request) {
 		account, err := auth(r)
 		if err != nil {
-			http.Error(w, "Google identity required", 401)
+			http.Error(w, "Sign in required", 401)
 			return
 		}
 		value, err := access.Read(r.Context(), account, contract.OperationsPath+url.PathEscape(r.PathValue("id")), nil)
@@ -147,7 +148,7 @@ func registerOperations(mux *http.ServeMux, auth Authorizer, access OperatorAcce
 	mux.HandleFunc("GET /audit", func(w http.ResponseWriter, r *http.Request) {
 		account, err := auth(r)
 		if err != nil {
-			http.Error(w, "Google identity required", 401)
+			http.Error(w, "Sign in required", 401)
 			return
 		}
 		result, err := access.Read(r.Context(), account, contract.AuditPath, r.URL.Query())
@@ -168,7 +169,7 @@ func registerOperations(mux *http.ServeMux, auth Authorizer, access OperatorAcce
 		mux.HandleFunc("GET /"+kind, func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)
 			if err != nil {
-				http.Error(w, "Google identity required", 401)
+				http.Error(w, "Sign in required", 401)
 				return
 			}
 			result, err := access.Read(r.Context(), account, "/v1/"+kind, r.URL.Query())
@@ -192,7 +193,7 @@ func registerOperations(mux *http.ServeMux, auth Authorizer, access OperatorAcce
 		mux.HandleFunc("GET /"+kind+"/{id}", func(w http.ResponseWriter, r *http.Request) {
 			account, err := auth(r)
 			if err != nil {
-				http.Error(w, "Google identity required", 401)
+				http.Error(w, "Sign in required", 401)
 				return
 			}
 			result, err := access.Read(r.Context(), account, "/v1/"+kind+"/"+url.PathEscape(r.PathValue("id")), nil)

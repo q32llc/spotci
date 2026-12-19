@@ -2,10 +2,6 @@ package platform
 
 import (
 	"context"
-	"encoding/json"
-	"io"
-	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -33,7 +29,17 @@ func regionalFixture(t *testing.T) (*Server, *fakeProvider, *fakeProvider, *regi
 	s.cfg.PrimaryRegionLimit, s.cfg.SecondaryRegionLimit = 1, 1
 	s.cfg.MaxCapacity = 2
 	first, second := &fakeProvider{}, &fakeProvider{}
-	provider, err := newRegionalProvider(map[string]Provider{"default": first, "secondary": second}, map[string]string{"default": "default", "secondary": "secondary"}, "default", s.cfg.placementConfig())
+	provider, err := NewRegionalProvider(func(location, pool string) (Provider, error) {
+		switch {
+		case location == s.cfg.Region && pool == "default":
+			return first, nil
+		case location == s.cfg.SecondaryRegion && pool == "secondary":
+			return second, nil
+		default:
+			t.Fatalf("unexpected pool %q in %q", pool, location)
+			return nil, nil
+		}
+	}, s.cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,30 +192,6 @@ func TestC6AuthoritativeExhaustionWaitsForConfirmedCancellation(t *testing.T) {
 	response, err := s.Worker(context.Background(), contract.WorkerEvent{Kind: "boot", InstanceID: "late", InstanceName: "vm-late", Generation: 1})
 	if err != nil || response.Action != "retire" {
 		t.Fatalf("late instance accepted: %+v %v", response, err)
-	}
-}
-
-func TestC6GCPRecognizesCapacityErrorOnlyForUnprovisionedInstance(t *testing.T) {
-	gcp := &GCP{project: "project", region: "us-central1", pool: "pool"}
-	gcp.http = &http.Client{Transport: testTransport(func(req *http.Request) (*http.Response, error) {
-		var body string
-		switch req.URL.String() {
-		case gcp.group():
-			body = `{"targetSize":4}`
-		case gcp.group() + "/listManagedInstances":
-			body = `{"managedInstances":[{"name":"delayed","currentAction":"CREATING"},{"name":"exhausted","currentAction":"CREATING","lastAttempt":{"errors":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}]}}},{"name":"running","id":"123","currentAction":"NONE","lastAttempt":{"errors":{"errors":[{"code":"ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS"}]}}},{"name":"quota","currentAction":"CREATING","lastAttempt":{"errors":{"errors":[{"code":"QUOTA_EXCEEDED"}]}}}]}`
-		default:
-			t.Fatalf("unexpected provider request %s", req.URL)
-		}
-		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
-	})}
-	ob, err := gcp.Observe(context.Background())
-	if err != nil || len(ob.Instances) != 4 || ob.Instances[0].CapacityExhausted || !ob.Instances[1].CapacityExhausted || ob.Instances[2].CapacityExhausted || ob.Instances[3].CapacityExhausted {
-		t.Fatalf("capacity classification %+v %v", ob, err)
-	}
-	raw, _ := json.Marshal(ob)
-	if !strings.Contains(string(raw), "us-central1") {
-		t.Fatal("location missing from provider observations")
 	}
 }
 

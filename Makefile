@@ -1,6 +1,6 @@
 .PHONY: test build bootstrap demo-job demo-selfhost demo-queue demo-recovery
 
-test: test-release
+test: test-release check-provider-dependencies
 	go test -race ./...
 
 build:
@@ -9,6 +9,7 @@ build:
 	go build -o bin/supervisor ./cmd/supervisor
 	go build -o bin/console ./cmd/console
 	go build -o bin/mcp ./cmd/mcp
+	go build -o bin/gateway ./cmd/gateway
 	go build -o bin/spotci ./cmd/spotci
 
 bootstrap:
@@ -27,6 +28,9 @@ demo-queue:
 
 test-release:
 	python3 -m unittest discover -s scripts -p 'test_release*.py' -v
+	python3 -m unittest discover -s scripts -p 'test_aws*.py' -v
+	python3 -m unittest discover -s scripts -p 'test_register_github_app.py' -v
+	cd image/aws && python3 -m unittest discover -p 'test_*.py' -v
 	bash -n scripts/bootstrap.sh scripts/teardown.sh scripts/runtime-settings.sh
 
 # Provide publisher-owned artifact references and an independently secured signing key.
@@ -55,3 +59,14 @@ demo-regions:
 .PHONY: demo-executors
 demo-executors:
 	./scripts/demo-executors-github.sh
+
+.PHONY: test-providers check-provider-dependencies
+test-providers: check-provider-dependencies
+	go test -race ./internal/providers/... ./internal/fleet ./internal/placement ./internal/platform
+
+check-provider-dependencies:
+	bash scripts/check-provider-dependencies.sh
+
+.PHONY: demo-aws
+demo-aws:
+	python3 scripts/demo-aws.py $(DEMO_AWS_ARGS)

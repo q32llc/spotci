@@ -25,6 +25,11 @@ apply_tf() {
   plan=$(mktemp)
   rm -f "$plan"
   "$TF" -chdir="$root" plan -input=false -out="$plan" "$@" || { rm -f "$plan"; return 1; }
+  if [[ -n ${SPOTCI_TF_PLAN_ACTIONS_FILE:-} ]]; then
+    # Save action-only evidence for upgrade verification. The full plan can
+    # contain private settings and must stay in its temporary local file.
+    "$TF" -chdir="$root" show -json "$plan" | jq -c --arg module "$root" '{module:$module,actions:[.resource_changes[]? | {address,actions:.change.actions}]}' >> "$SPOTCI_TF_PLAN_ACTIONS_FILE" || { rm -f "$plan"; return 1; }
+  fi
   "$TF" -chdir="$root" apply -input=false "$plan" || { rm -f "$plan"; return 1; }
   rm -f "$plan"
 }

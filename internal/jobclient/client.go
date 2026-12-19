@@ -18,10 +18,12 @@ import (
 )
 
 type TokenSource func(context.Context) (string, error)
+type RequestSigner func(context.Context, *http.Request) error
 
 type Client struct {
 	base            string
 	token           TokenSource
+	signer          RequestSigner
 	http            *http.Client
 	controller      bool
 	expectedAccount string
@@ -39,7 +41,7 @@ func (e *HTTPError) Error() string {
 	}
 	switch e.Status {
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return "access denied; check Google identity and IAP programmatic access"
+		return "access denied; check installation identity and API permissions"
 	case http.StatusConflict:
 		return "authenticated identity conflicts with selected account; select the matching profile or account"
 	case http.StatusNotFound:
@@ -50,6 +52,32 @@ func (e *HTTPError) Error() string {
 }
 
 func New(base string, token TokenSource) (*Client, error) {
+	if token == nil {
+		return nil, errors.New("SpotCI identity token source is required")
+	}
+	c, err := newClient(base)
+	if err != nil {
+		return nil, err
+	}
+	c.token = token
+	return c, nil
+}
+
+// NewSigned uses a request authentication mechanism such as AWS SigV4.
+func NewSigned(base string, signer RequestSigner) (*Client, error) {
+	if signer == nil {
+		return nil, errors.New("SpotCI request signer is required")
+	}
+	c, err := newClient(base)
+	if err != nil {
+		return nil, err
+	}
+	c.signer = signer
+	c.controller = true
+	return c, nil
+}
+
+func newClient(base string) (*Client, error) {
 	u, err := url.Parse(base)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
 		return nil, errors.New("invalid SpotCI URL; use the installation origin")
@@ -57,10 +85,7 @@ func New(base string, token TokenSource) (*Client, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || u.Hostname() == "127.0.0.1" || u.Hostname() == "::1")) {
 		return nil, errors.New("SpotCI URL must use HTTPS")
 	}
-	if token == nil {
-		return nil, errors.New("SpotCI identity token source is required")
-	}
-	return &Client{base: strings.TrimRight(base, "/"), token: token, http: &http.Client{
+	return &Client{base: strings.TrimRight(base, "/"), http: &http.Client{
 		Timeout: 20 * time.Second,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -137,13 +162,6 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	if len(query) > 0 {
 		path += "?" + query.Encode()
 	}
-	token, err := c.token(ctx)
-	if err != nil {
-		return err
-	}
-	if token == "" {
-		return errors.New("Google identity token is empty")
-	}
 	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
 	if err != nil {
 		return err
@@ -152,16 +170,31 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
 	if c.expectedAccount != "" {
 		req.Header.Set("X-SpotCI-Expected-Account", c.expectedAccount)
 	}
 	// The controller needs the original signature if Cloud Run IAM strips it.
 	if c.controller {
-		req.Header.Set("X-SpotCI-Identity", token)
 		if c.actor != "" {
 			req.Header.Set(contract.ActorHeader, c.actor)
 			req.Header.Set(contract.ScopeHeader, c.scope)
+		}
+	}
+	if c.signer != nil {
+		if err := c.signer(ctx, req); err != nil {
+			return err
+		}
+	} else {
+		token, err := c.token(ctx)
+		if err != nil {
+			return err
+		}
+		if token == "" {
+			return errors.New("SpotCI identity token is empty")
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if c.controller {
+			req.Header.Set("X-SpotCI-Identity", token)
 		}
 	}
 	res, err := c.http.Do(req)

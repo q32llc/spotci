@@ -9,11 +9,11 @@ import (
 	"sync"
 	"time"
 
-	"cloud.google.com/go/datastore"
 	"github.com/q32llc/spotci/internal/contract"
 	"github.com/q32llc/spotci/internal/executor"
 	"github.com/q32llc/spotci/internal/placement"
 	"github.com/q32llc/spotci/internal/sizing"
+	records "github.com/q32llc/spotci/internal/state"
 )
 
 var ErrNotFound = errors.New("job not found")
@@ -69,6 +69,8 @@ type recoveryCandidate struct {
 }
 
 type state struct {
+	DispatchRevision        uint64
+	DispatchedRevision      uint64
 	ContainerAbsentAssigned map[string]bool
 	ContainerLedger         executor.Ledger
 	ContainerRegistrations  map[string]containerRegistration
@@ -117,36 +119,39 @@ type Store interface {
 	WarmCandidates(context.Context, time.Time, time.Time, int) ([]string, error)
 }
 
-type record struct {
-	Data []byte `datastore:",noindex"`
-}
-
-type Datastore struct {
-	client      *datastore.Client
-	pool        string
+type RecordStore struct {
+	backend     records.Backend
 	migrationMu sync.Mutex
 	migrated    bool
 }
 
-func NewDatastore(ctx context.Context, project, pool string) (*Datastore, error) {
-	client, err := datastore.NewClient(ctx, project)
-	if err != nil {
-		return nil, err
-	}
-	return &Datastore{client: client, pool: pool}, nil
+func NewRecordStore(backend records.Backend) *RecordStore { return &RecordStore{backend: backend} }
+
+func (s *RecordStore) poolKey() records.Key { return records.Key{Kind: "SpotCIPool"} }
+func (s *RecordStore) jobKey(id int64) records.Key {
+	return records.Key{Kind: "SpotCIJob", Name: strconv.FormatInt(id, 10)}
+}
+func (s *RecordStore) workerKey(name string) records.Key {
+	return records.Key{Kind: "SpotCIWorker", Name: name}
 }
 
-func (s *Datastore) poolKey() *datastore.Key { return datastore.NameKey("SpotCIPool", s.pool, nil) }
-func (s *Datastore) jobKey(id int64) *datastore.Key {
-	return datastore.NameKey("SpotCIJob", strconv.FormatInt(id, 10), s.poolKey())
+func decodeRecord(r records.Reader, k records.Key, dst any) error {
+	data, err := r.Get(k)
+	if errors.Is(err, records.ErrNotFound) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dst)
 }
-func (s *Datastore) workerKey(name string) *datastore.Key {
-	return datastore.NameKey("SpotCIWorker", name, s.poolKey())
+func (s *RecordStore) readRecord(ctx context.Context, k records.Key, dst any) error {
+	return s.backend.Read(ctx, func(r records.Reader) error { return decodeRecord(r, k, dst) })
 }
 
 type transactionJobs struct {
-	store    *Datastore
-	tx       *datastore.Transaction
+	store    *RecordStore
+	tx       records.Transaction
 	pending  map[int64]contract.Job
 	workers  map[string]worker
 	metadata map[string][]byte
@@ -156,15 +161,8 @@ func (j *transactionJobs) Get(id int64) (contract.Job, error) {
 	if job, ok := j.pending[id]; ok {
 		return job, nil
 	}
-	var r record
-	if err := j.tx.Get(j.store.jobKey(id), &r); err != nil {
-		if errors.Is(err, datastore.ErrNoSuchEntity) {
-			return contract.Job{}, ErrNotFound
-		}
-		return contract.Job{}, err
-	}
 	var job contract.Job
-	err := json.Unmarshal(r.Data, &job)
+	err := decodeRecord(j.tx, j.store.jobKey(id), &job)
 	return job, err
 }
 func (j *transactionJobs) Put(job contract.Job) error { j.pending[job.ID] = job; return nil }
@@ -172,15 +170,8 @@ func (j *transactionJobs) GetWorker(name string) (worker, error) {
 	if wr, ok := j.workers[name]; ok {
 		return wr, nil
 	}
-	var r record
-	if err := j.tx.Get(j.store.workerKey(name), &r); err != nil {
-		if errors.Is(err, datastore.ErrNoSuchEntity) {
-			return worker{}, ErrNotFound
-		}
-		return worker{}, err
-	}
 	var wr worker
-	err := json.Unmarshal(r.Data, &wr)
+	err := decodeRecord(j.tx, j.store.workerKey(name), &wr)
 	return wr, err
 }
 func (j *transactionJobs) PutWorker(wr worker) error {
@@ -188,16 +179,11 @@ func (j *transactionJobs) PutWorker(wr worker) error {
 	return nil
 }
 
-func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) error {
-	_, err := s.client.RunInTransaction(ctx, func(tx *datastore.Transaction) error {
-		var r record
+func (s *RecordStore) Update(ctx context.Context, fn func(*state, jobs) error) error {
+	return s.backend.Update(ctx, func(tx records.Transaction) error {
 		st := state{Active: map[int64]bool{}}
-		err := tx.Get(s.poolKey(), &r)
-		if err == nil {
-			if err = json.Unmarshal(r.Data, &st); err != nil {
-				return err
-			}
-		} else if !errors.Is(err, datastore.ErrNoSuchEntity) {
+		err := decodeRecord(tx, s.poolKey(), &st)
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return err
 		}
 		if st.Active == nil {
@@ -216,7 +202,7 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 			if err != nil {
 				return err
 			}
-			if _, err = tx.Put(s.jobKey(id), &record{Data: data}); err != nil {
+			if err = tx.Put(s.jobKey(id), data); err != nil {
 				return err
 			}
 		}
@@ -225,7 +211,7 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 			if err != nil {
 				return err
 			}
-			if _, err = tx.Put(s.workerKey(name), &record{Data: data}); err != nil {
+			if err = tx.Put(s.workerKey(name), data); err != nil {
 				return err
 			}
 		}
@@ -237,7 +223,7 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 				}
 				continue
 			}
-			if _, err := tx.Put(s.metaKey(kind, key), &record{Data: data}); err != nil {
+			if err := tx.Put(s.metaKey(kind, key), data); err != nil {
 				return err
 			}
 		}
@@ -245,22 +231,13 @@ func (s *Datastore) Update(ctx context.Context, fn func(*state, jobs) error) err
 		if err != nil {
 			return err
 		}
-		_, err = tx.Put(s.poolKey(), &record{Data: data})
-		return err
+		return tx.Put(s.poolKey(), data)
 	})
-	return err
 }
 
-func (s *Datastore) GetJob(ctx context.Context, id int64) (contract.Job, error) {
-	var r record
-	if err := s.client.Get(ctx, s.jobKey(id), &r); err != nil {
-		if errors.Is(err, datastore.ErrNoSuchEntity) {
-			return contract.Job{}, ErrNotFound
-		}
-		return contract.Job{}, err
-	}
+func (s *RecordStore) GetJob(ctx context.Context, id int64) (contract.Job, error) {
 	var job contract.Job
-	err := json.Unmarshal(r.Data, &job)
+	err := s.readRecord(ctx, s.jobKey(id), &job)
 	return job, err
 }
 

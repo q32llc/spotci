@@ -178,12 +178,12 @@
 {{else if .Connect}}
 <h1>Connect agent</h1>
 <section class="card connect">
-{{if .MCPURL}}<h2>Remote client</h2><p>Connect using Google sign-in.</p>
+{{if .MCPURL}}<h2>Remote client</h2><p>Connect using your installation sign-in.</p>
 <pre id="remote-config">{"mcpServers":{"spotci":{"type":"streamable-http","url":"{{.MCPURL}}"}}}</pre>
 <button type="button" data-copy="remote-config">Copy configuration</button>
 {{else}}<h2>Remote client</h2><p>Remote access requires OAuth configuration by your installation administrator.</p>{{end}}
-<h2>Local client</h2><p>Use your selected gcloud identity.</p>
-<pre id="local-config">spotci mcp serve --stdio --url {{.Origin}} --account {{.Account}}</pre>
+<h2>Local client</h2><p>Use your configured installation credentials.</p>
+<pre id="local-config">{{if .LocalCommand}}{{.LocalCommand}}{{else}}spotci mcp serve --stdio --url {{.Origin}} --account {{.Account}}{{end}}</pre>
 <button type="button" data-copy="local-config">Copy command</button>
 <p><button id="connection-test" type="button">Test connection</button></p><pre id="connection-result" role="status" hidden></pre>
 <p>Try asking “Why is my oldest job waiting?”</p>

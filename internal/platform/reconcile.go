@@ -13,6 +13,8 @@ import (
 )
 
 type poolView struct {
+	DispatchRevision   uint64
+	DispatchedRevision uint64
 	ContainerSlots     int
 	Workers            map[string]*worker
 	Requests           map[int64]time.Time
@@ -30,7 +32,7 @@ type poolView struct {
 
 func viewState(st state) poolView {
 	st.normalize()
-	return poolView{ContainerSlots: len(st.ContainerRegistrations), Workers: st.Workers, Requests: st.Requests, RequestSizes: st.RequestSizes, RequestPools: st.RequestPools, RegionHealth: st.RegionHealth, WarmPending: st.WarmPending, WarmReservedMicros: st.WarmBudget.ReservedMicros, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
+	return poolView{DispatchRevision: st.DispatchRevision, DispatchedRevision: st.DispatchedRevision, ContainerSlots: len(st.ContainerRegistrations), Workers: st.Workers, Requests: st.Requests, RequestSizes: st.RequestSizes, RequestPools: st.RequestPools, RegionHealth: st.RegionHealth, WarmPending: st.WarmPending, WarmReservedMicros: st.WarmBudget.ReservedMicros, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
 }
 func (s *Server) snapshot(ctx context.Context) (poolView, error) {
 	v, err := s.store.ReadPool(ctx)
@@ -103,14 +105,34 @@ func member(ob Observation, id, name string) *Instance {
 	}
 	return nil
 }
-func settled(m Instance) bool { return m.Action == "" || m.Action == "NONE" }
+
+// Empty or definitively failed launches can be canceled by lowering the
+// desired target. Unidentified pending machines may still materialize.
+func onlyFailedPlaceholders(ob Observation) bool {
+	for _, instance := range ob.Instances {
+		if instance.ID != "" || !instance.CapacityExhausted {
+			return false
+		}
+	}
+	return true
+}
+
+func settled(m Instance) bool { return m.Settled() }
 
 func (s *Server) Reconcile(ctx context.Context) error {
 	return withLease(ctx, s.store, randomOwner(), s.now(), func(ctx context.Context) error {
+		snapshot, err := s.store.ReadPool(ctx)
+		if err != nil {
+			return err
+		}
 		if err := s.reconcile(ctx); err != nil {
 			return err
 		}
-		return s.store.Update(ctx, func(st *state, _ jobs) error { st.ObservedAt = s.now(); return nil })
+		return s.store.Update(ctx, func(st *state, _ jobs) error {
+			st.ObservedAt = s.now()
+			st.ackDispatch(snapshot.DispatchRevision)
+			return nil
+		})
 	})
 }
 func (s *Server) reconcile(ctx context.Context) error {
@@ -298,7 +320,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 			return s.store.Update(ctx, func(st *state, _ jobs) error { st.Requests = map[int64]time.Time{}; return nil })
 		}
 	}
-	if len(ob.Instances) == 0 && live == 0 && ob.Target > 0 {
+	if onlyFailedPlaceholders(ob) && live == 0 && ob.Target > 0 {
 		expired := false
 		for _, at := range v.Requests {
 			if now.Sub(at) > 8*time.Minute {
@@ -473,7 +495,7 @@ func recordWorkerEvent(w *worker, j jobs, kind string, now time.Time, source, de
 }
 func (s *Server) Worker(ctx context.Context, e contract.WorkerEvent) (contract.WorkerResponse, error) {
 	out := contract.WorkerResponse{Generation: e.Generation, Action: "wait"}
-	if e.Generation != 1 || e.InstanceID == "" || e.InstanceName == "" {
+	if e.Generation <= 0 || e.InstanceID == "" || e.InstanceName == "" {
 		out.Action = "retire"
 		return out, nil
 	}
@@ -492,6 +514,10 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		return out, err
 	}
 	wr := v.Workers[e.InstanceID]
+	if wr != nil && (wr.Generation != e.Generation || wr.Name != e.InstanceName) {
+		out.Action = "retire"
+		return out, nil
+	}
 	if e.Kind == "claim" && wr != nil && wr.Phase == "warm" {
 		if wr.Generation != e.Generation || wr.Name != e.InstanceName {
 			out.Action = "retire"
@@ -521,7 +547,7 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 		if ob.Target > 0 && (len(ob.Instances) == 0 || m != nil && m.ID == "") {
 			return out, errBusy
 		}
-		if m == nil || m.ID != e.InstanceID || m.Name != e.InstanceName || ob.Target < 1 || ob.Target > s.hardLimit() || len(ob.Instances) > s.hardLimit() {
+		if m == nil || m.ID != e.InstanceID || m.Name != e.InstanceName || m.EffectiveGeneration() != e.Generation || ob.Target < 1 || ob.Target > s.hardLimit() || len(ob.Instances) > s.hardLimit() {
 			out.Action = "retire"
 			return out, nil
 		}
@@ -693,6 +719,7 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 	case "exit", "interrupted":
 		out.Action = "retire"
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
+			st.requestDispatch()
 			w := st.Workers[e.InstanceID]
 			priorPhase := w.Phase
 			w.Phase = "retire"
@@ -724,7 +751,7 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 			return recordWorkerEvent(w, j, "worker_exit", now, "worker", "Runner process exited")
 		})
 		if err == nil && s.dispatcher != nil {
-			if dispatchErr := s.dispatcher.Dispatch(ctx); dispatchErr != nil {
+			if dispatchErr := s.dispatchPending(ctx); dispatchErr != nil {
 				slog.Warn("worker exit dispatch failed", "error", dispatchErr)
 			}
 		}

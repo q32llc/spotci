@@ -10,40 +10,14 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/q32llc/spotci/internal/jobclient"
 	"github.com/q32llc/spotci/internal/mcp"
+	gcpremoteauth "github.com/q32llc/spotci/internal/providers/gcp/remoteauth"
 	"github.com/q32llc/spotci/internal/remoteauth"
 )
-
-type reader struct {
-	api              *jobclient.Client
-	identity         remoteauth.Identity
-	project, console string
-}
-
-func (r reader) Link(id int64) string { return r.console + "/jobs/" + strconv.FormatInt(id, 10) }
-
-func (r reader) Read(ctx context.Context, path string, query url.Values) (map[string]any, error) {
-	if path == "/v1/whoami" || path == "/v1/doctor" {
-		fleet, err := r.api.Read(ctx, "/v1/fleet", nil)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"account": r.identity.Email, "project": r.project, "installation_id": fleet["installation_id"], "role": r.identity.Role, "scopes": strings.Fields(r.identity.Scope), "server_version": "0.6.0", "observed_at": fleet["observed_at"], "health": fleet["health"]}, nil
-	}
-	return r.api.Read(ctx, path, query)
-}
-
-func (r reader) Write(ctx context.Context, path string, body any) (map[string]any, error) {
-	if r.identity.Role != "operator" || !remoteauth.HasWrite(r.identity.Scope) {
-		return nil, errors.New("operator write access required")
-	}
-	return r.api.Write(ctx, path, body)
-}
 
 func main() {
 	project, controller, console := os.Getenv("PROJECT_ID"), os.Getenv("CONTROLLER_URL"), os.Getenv("CONSOLE_URL")
@@ -62,7 +36,7 @@ func main() {
 	if err != nil || len(raw) > 1<<20 || json.Unmarshal(raw, &creds) != nil {
 		log.Fatal("invalid MCP Google OAuth client configuration")
 	}
-	store, err := remoteauth.NewDatastore(context.Background(), project, "spotci-mcp-auth")
+	store, err := gcpremoteauth.NewDatastore(context.Background(), project, "spotci-mcp-auth")
 	if err != nil {
 		log.Fatal("MCP authorization database unavailable")
 	}
@@ -70,33 +44,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	server, err := remoteauth.New(remoteauth.Config{Origin: origin, Project: project, GoogleClientID: creds.Web.ClientID, GoogleClientSecret: creds.Web.ClientSecret, AllowedEmail: os.Getenv("MCP_ALLOWED_EMAIL"), OperatorEmail: os.Getenv("SPOTCI_OPERATOR_EMAIL")}, store,
-		func(w http.ResponseWriter, req *http.Request, identity remoteauth.Identity) {
-			var rpc mcp.Request
-			w.Header().Set("Content-Type", "application/json")
-			if err := remoteauth.ReadJSON(req.Body, &rpc); err != nil {
-				w.WriteHeader(400)
-				_ = json.NewEncoder(w).Encode(mcp.Response{JSONRPC: "2.0", Error: &mcp.RPCError{Code: -32700, Message: "Invalid JSON request"}})
-				return
-			}
-			if len(rpc.ID) == 0 && strings.HasPrefix(rpc.Method, "notifications/") {
-				w.WriteHeader(http.StatusAccepted)
-				return
-			}
-			if len(rpc.ID) == 0 {
-				w.WriteHeader(400)
-				_ = json.NewEncoder(w).Encode(mcp.Response{JSONRPC: "2.0", Error: &mcp.RPCError{Code: -32600, Message: "Request ID required"}})
-				return
-			}
-			if mcp.RequiresWriteScope(rpc) && !remoteauth.HasWrite(identity.Scope) {
-				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", resource_metadata="%s/.well-known/oauth-protected-resource/mcp", scope="%s %s"`, origin, remoteauth.Scope, remoteauth.WriteScope))
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]string{"error": "insufficient_scope"})
-				return
-			}
-			resp := mcp.Dispatch(req.Context(), rpc, reader{api: api.ForActor(identity.Email, identity.Scope), identity: identity, project: project, console: console})
-			_ = json.NewEncoder(w).Encode(resp)
-		})
+	provider, err := gcpremoteauth.GoogleProvider(origin, creds.Web.ClientID, creds.Web.ClientSecret)
+	if err != nil {
+		log.Fatal(err)
+	}
+	server, err := remoteauth.NewWithProvider(remoteauth.Config{Origin: origin, Project: project, AllowedEmail: os.Getenv("MCP_ALLOWED_EMAIL"), OperatorEmail: os.Getenv("SPOTCI_OPERATOR_EMAIL")}, store, provider,
+		mcp.RemoteHandler(api, project, console, origin))
 	if err != nil {
 		log.Fatal(err)
 	}

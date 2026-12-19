@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -120,5 +121,23 @@ func TestExecutorTimelineKindsAndRedaction(t *testing.T) {
 	}
 	if last := safe[len(safe)-1]; last.Kind != "unknown" || last.Source != "unknown" {
 		t.Fatalf("unknown event data retained: %+v", last)
+	}
+}
+
+func TestAWSArchiveIncludesOnlyValidatedInstanceIdentity(t *testing.T) {
+	now := time.Now().UTC()
+	scope := Scope{Provider: "aws", Project: "123456789012", InstallationID: 123, Repository: "customer/ci", Pool: "aws-workers", JobID: 42, Since: now.Add(-time.Hour), Until: now}
+	job := contract.Job{ID: 42, InstallationID: 123, Repository: "customer/ci", InstanceID: "i-0123456789abcdef0", Status: "completed", Conclusion: "success", Events: []contract.Event{{Kind: "queued", Source: "github", At: now.Add(-time.Minute)}}}
+	reader := &fixtureReader{selected: scope, job: job}
+	path := filepath.Join(t.TempDir(), "aws.zip")
+	if _, err := Collect(context.Background(), reader, scope, "dynamodb", path, nil); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := Inspect(path)
+	if err != nil || archive.Manifest.Scope.Provider != "aws" || !strings.Contains(string(archive.Files["job.json"]), "i-0123456789abcdef0") {
+		t.Fatalf("invalid AWS diagnostic %v", err)
+	}
+	if _, err := Collect(context.Background(), reader, scope, "datastore", filepath.Join(t.TempDir(), "wrong.zip"), nil); err == nil {
+		t.Fatal("AWS scope accepted GCP datastore source")
 	}
 }

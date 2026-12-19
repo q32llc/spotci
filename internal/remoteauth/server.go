@@ -22,7 +22,6 @@ import (
 	"github.com/q32llc/spotci/internal/contract"
 	"golang.org/x/net/idna"
 	"golang.org/x/oauth2"
-	"google.golang.org/api/idtoken"
 )
 
 const (
@@ -39,49 +38,27 @@ type Identity struct {
 }
 
 type Config struct {
-	Origin, Project, GoogleClientID, GoogleClientSecret string
-	AllowedEmail, OperatorEmail                         string
+	Origin, Project             string
+	AllowedEmail, OperatorEmail string
 }
 
 type Server struct {
-	config       Config
-	store        Store
-	google       oauth2.Config
-	verifyGoogle func(context.Context, *oauth2.Token, string) (Identity, error)
-	now          func() time.Time
-	serveMCP     func(http.ResponseWriter, *http.Request, Identity)
+	config   Config
+	store    Store
+	upstream Provider
+	now      func() time.Time
+	serveMCP func(http.ResponseWriter, *http.Request, Identity)
 }
 
-func New(cfg Config, store Store, mcp func(http.ResponseWriter, *http.Request, Identity)) (*Server, error) {
+func NewWithProvider(cfg Config, store Store, provider Provider, mcp func(http.ResponseWriter, *http.Request, Identity)) (*Server, error) {
 	u, err := url.Parse(cfg.Origin)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || cfg.Project == "" || cfg.GoogleClientID == "" || cfg.GoogleClientSecret == "" || cfg.AllowedEmail == "" || store == nil || mcp == nil {
-		return nil, errors.New("remote MCP requires HTTPS origin, Google OAuth client, installation and permitted account")
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || cfg.Project == "" || cfg.AllowedEmail == "" || store == nil || mcp == nil {
+		return nil, errors.New("remote MCP requires HTTPS origin, installation and permitted account")
 	}
-	validator, err := idtoken.NewValidator(context.Background())
-	if err != nil {
+	if err := provider.Validate(cfg.Origin); err != nil {
 		return nil, err
 	}
-	s := &Server{config: cfg, store: store, now: time.Now, serveMCP: mcp}
-	s.google = oauth2.Config{
-		ClientID: cfg.GoogleClientID, ClientSecret: cfg.GoogleClientSecret,
-		RedirectURL: cfg.Origin + "/oauth/google/callback", Scopes: []string{"openid", "email"},
-		Endpoint: oauth2.Endpoint{AuthURL: "https://accounts.google.com/o/oauth2/v2/auth", TokenURL: "https://oauth2.googleapis.com/token", AuthStyle: oauth2.AuthStyleInParams},
-	}
-	s.verifyGoogle = func(ctx context.Context, token *oauth2.Token, nonce string) (Identity, error) {
-		raw, _ := token.Extra("id_token").(string)
-		p, err := validator.Validate(ctx, raw, cfg.GoogleClientID)
-		if err != nil || (p.Issuer != "https://accounts.google.com" && p.Issuer != "accounts.google.com") || p.Subject == "" {
-			return Identity{}, errors.New("Google identity could not be verified")
-		}
-		email, _ := p.Claims["email"].(string)
-		verified, _ := p.Claims["email_verified"].(bool)
-		received, _ := p.Claims["nonce"].(string)
-		if !verified || email == "" || !constant(received, nonce) {
-			return Identity{}, errors.New("Google identity or login nonce was invalid")
-		}
-		return Identity{Email: email, Subject: p.Subject, Role: "viewer", Scope: Scope}, nil
-	}
-	return s, nil
+	return &Server{config: cfg, store: store, upstream: provider, now: time.Now, serveMCP: mcp}, nil
 }
 
 func constant(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
@@ -151,7 +128,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.serverMetadata)
 	mux.HandleFunc("POST /oauth/register", s.register)
 	mux.HandleFunc("GET /oauth/authorize", s.authorize)
-	mux.HandleFunc("GET /oauth/google/callback", s.callback)
+	mux.HandleFunc("GET "+s.upstream.CallbackPath, s.callback)
 	mux.HandleFunc("POST /oauth/consent", s.consent)
 	mux.HandleFunc("POST /oauth/token", s.token)
 	mux.HandleFunc("POST /oauth/revoke", s.revoke)
@@ -260,8 +237,8 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 500, "server_error")
 		return
 	}
-	err = s.store.Update(r.Context(), func(tx transaction) error {
-		return tx.Put("client:"+id, record{Kind: "client", ClientID: id, ClientName: req.Name, Redirects: req.Redirects})
+	err = s.store.Update(r.Context(), func(tx Transaction) error {
+		return tx.Put("client:"+id, Record{Kind: "client", ClientID: id, ClientName: req.Name, Redirects: req.Redirects})
 	})
 	if err != nil {
 		oauthError(w, 503, "temporarily_unavailable")
@@ -291,8 +268,8 @@ func (s *Server) validResource(resource string) bool {
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	clientID, redirect := q.Get("client_id"), q.Get("redirect_uri")
-	var client record
-	err := s.store.Update(r.Context(), func(tx transaction) error { var e error; client, e = tx.Get("client:" + clientID); return e })
+	var client Record
+	err := s.store.Update(r.Context(), func(tx Transaction) error { var e error; client, e = tx.Get("client:" + clientID); return e })
 	if err != nil || !contains(client.Redirects, redirect) || client.Kind != "client" {
 		oauthError(w, 400, "invalid_client")
 		return
@@ -318,29 +295,29 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	verifier := oauth2.GenerateVerifier()
-	flow := record{Kind: "google", ClientID: clientID, ClientName: client.ClientName, Redirect: redirect, Challenge: q.Get("code_challenge"), State: q.Get("state"), Resource: s.resource(), Scope: scope, BrowserHash: hash(browser), GoogleVerifier: verifier, GoogleNonce: nonce, Expires: s.now().Add(flowLifetime)}
-	if err = s.store.Update(r.Context(), func(tx transaction) error { return tx.Put("google:"+state, flow) }); err != nil {
+	flow := Record{Kind: "google", ClientID: clientID, ClientName: client.ClientName, Redirect: redirect, Challenge: q.Get("code_challenge"), State: q.Get("state"), Resource: s.resource(), Scope: scope, BrowserHash: hash(browser), GoogleVerifier: verifier, GoogleNonce: nonce, Expires: s.now().Add(flowLifetime)}
+	if err = s.store.Update(r.Context(), func(tx Transaction) error { return tx.Put("google:"+state, flow) }); err != nil {
 		oauthError(w, 503, "temporarily_unavailable")
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: browser, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: int(flowLifetime.Seconds())})
-	http.Redirect(w, r, s.google.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("nonce", nonce)), http.StatusFound)
+	http.Redirect(w, r, s.upstream.OAuth.AuthCodeURL(state, oauth2.S256ChallengeOption(verifier), oauth2.SetAuthURLParam("nonce", nonce)), http.StatusFound)
 }
 
-func (s *Server) takeFlow(r *http.Request, key, kind string) (record, error) {
+func (s *Server) takeFlow(r *http.Request, key, kind string) (Record, error) {
 	cookie, err := r.Cookie(cookieName)
 	if err != nil {
-		return record{}, errMissing
+		return Record{}, ErrMissing
 	}
-	var flow record
-	err = s.store.Update(r.Context(), func(tx transaction) error {
+	var flow Record
+	err = s.store.Update(r.Context(), func(tx Transaction) error {
 		var e error
 		flow, e = tx.Get(key)
 		if e != nil {
 			return e
 		}
 		if flow.Kind != kind || !s.now().Before(flow.Expires) || !constant(flow.BrowserHash, hash(cookie.Value)) {
-			return errMissing
+			return ErrMissing
 		}
 		return tx.Delete(key)
 	})
@@ -360,12 +337,12 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		s.redirect(w, r, flow, "", "access_denied")
 		return
 	}
-	token, err := s.google.Exchange(r.Context(), q.Get("code"), oauth2.VerifierOption(flow.GoogleVerifier))
+	token, err := s.upstream.OAuth.Exchange(r.Context(), q.Get("code"), oauth2.VerifierOption(flow.GoogleVerifier))
 	if err != nil {
 		s.redirect(w, r, flow, "", "access_denied")
 		return
 	}
-	id, err := s.verifyGoogle(r.Context(), token, flow.GoogleNonce)
+	id, err := s.upstream.Verify(r.Context(), token, flow.GoogleNonce)
 	if err != nil || !s.allowedScope(id.Email, flow.Scope) {
 		s.redirect(w, r, flow, "", "access_denied")
 		return
@@ -388,13 +365,13 @@ func (s *Server) callback(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 500, "server_error")
 		return
 	}
-	if err = s.store.Update(r.Context(), func(tx transaction) error { return tx.Put("consent:"+intent, flow) }); err != nil {
+	if err = s.store.Update(r.Context(), func(tx Transaction) error { return tx.Put("consent:"+intent, flow) }); err != nil {
 		oauthError(w, 503, "temporarily_unavailable")
 		return
 	}
 	// A navigation POST from a document with no-referrer serializes its Origin
 	// as null. The consent form needs the real same-origin value, while its
-	// Google callback URL contains sensitive query parameters.
+	// identity callback URL contains sensitive query parameters.
 	w.Header().Set("Referrer-Policy", "strict-origin")
 	w.Header().Set("Content-Security-Policy", contentSecurityPolicy(redirect))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -427,14 +404,14 @@ func (s *Server) consent(w http.ResponseWriter, r *http.Request) {
 	flow.Kind = "code"
 	flow.BrowserHash = ""
 	flow.Expires = s.now().Add(5 * time.Minute)
-	if err = s.store.Update(r.Context(), func(tx transaction) error { return tx.Put("code:"+code, flow) }); err != nil {
+	if err = s.store.Update(r.Context(), func(tx Transaction) error { return tx.Put("code:"+code, flow) }); err != nil {
 		oauthError(w, 503, "temporarily_unavailable")
 		return
 	}
 	s.redirect(w, r, flow, code, "")
 }
 
-func (s *Server) redirect(w http.ResponseWriter, r *http.Request, flow record, code, problem string) {
+func (s *Server) redirect(w http.ResponseWriter, r *http.Request, flow Record, code, problem string) {
 	u, err := url.Parse(flow.Redirect)
 	if err != nil || !validRedirect(flow.Redirect) {
 		oauthError(w, 400, "invalid_redirect_uri")
@@ -491,9 +468,9 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 	}
 	invalid := false
 	issuedScope := ""
-	err = s.store.Update(r.Context(), func(tx transaction) error {
+	err = s.store.Update(r.Context(), func(tx Transaction) error {
 		invalid = false
-		var grant record
+		var grant Record
 		if grantType == "authorization_code" {
 			codeKey := "code:" + form.Get("code")
 			g, e := tx.Get(codeKey)
@@ -504,7 +481,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			verifier := form.Get("code_verifier")
 			digest := sha256.Sum256([]byte(verifier))
 			if grant.Kind != "code" || grant.ClientID != clientID || grant.Redirect != form.Get("redirect_uri") || len(verifier) < 43 || len(verifier) > 128 || !constant(base64.RawURLEncoding.EncodeToString(digest[:]), grant.Challenge) || !s.now().Before(grant.Expires) || !s.allowedScope(grant.Email, grant.Scope) {
-				return errMissing
+				return ErrMissing
 			}
 			if e = tx.Delete(codeKey); e != nil {
 				return e
@@ -517,14 +494,14 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 				return e
 			}
 			if rr.Kind != "refresh" || rr.ClientID != clientID || !s.now().Before(rr.Expires) {
-				return errMissing
+				return ErrMissing
 			}
 			grant, e = tx.Get("family:" + rr.Family)
 			if e != nil {
 				return e
 			}
 			if grant.Revoked || !s.now().Before(grant.Expires) || !s.allowedScope(grant.Email, grant.Scope) {
-				return errMissing
+				return ErrMissing
 			}
 			if rr.Used {
 				grant.Revoked = true
@@ -540,7 +517,7 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		grant.Kind = "family"
 		grant.Resource = s.resource()
 		if form.Get("scope") != "" && requestedScope != grant.Scope {
-			return errMissing
+			return ErrMissing
 		}
 		issuedScope = grant.Scope
 		grant.Expires = s.now().Add(refreshLifetime)
@@ -550,12 +527,12 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 		if e := tx.Put("family:"+grant.Family, grant); e != nil {
 			return e
 		}
-		if e := tx.Put("access:"+access, record{Kind: "access", Family: grant.Family, ClientID: clientID, Expires: s.now().Add(accessLifetime)}); e != nil {
+		if e := tx.Put("access:"+access, Record{Kind: "access", Family: grant.Family, ClientID: clientID, Expires: s.now().Add(accessLifetime)}); e != nil {
 			return e
 		}
-		return tx.Put("refresh:"+refresh, record{Kind: "refresh", Family: grant.Family, ClientID: clientID, Expires: grant.Expires})
+		return tx.Put("refresh:"+refresh, Record{Kind: "refresh", Family: grant.Family, ClientID: clientID, Expires: grant.Expires})
 	})
-	if invalid || errors.Is(err, errMissing) {
+	if invalid || errors.Is(err, ErrMissing) {
 		oauthError(w, 400, "invalid_grant")
 		return
 	}
@@ -576,10 +553,10 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 400, "invalid_request")
 		return
 	}
-	err := s.store.Update(r.Context(), func(tx transaction) error {
+	err := s.store.Update(r.Context(), func(tx Transaction) error {
 		for _, kind := range []string{"refresh:", "access:"} {
 			t, e := tx.Get(kind + token)
-			if errors.Is(e, errMissing) {
+			if errors.Is(e, ErrMissing) {
 				continue
 			}
 			if e != nil {
@@ -589,7 +566,7 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 				return nil
 			}
 			g, e := tx.Get("family:" + t.Family)
-			if errors.Is(e, errMissing) {
+			if errors.Is(e, ErrMissing) {
 				return nil
 			}
 			if e != nil {
@@ -609,20 +586,20 @@ func (s *Server) revoke(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) authenticate(ctx context.Context, access string) (Identity, error) {
 	var identity Identity
-	err := s.store.Update(ctx, func(tx transaction) error {
+	err := s.store.Update(ctx, func(tx Transaction) error {
 		t, e := tx.Get("access:" + access)
 		if e != nil {
 			return e
 		}
 		if t.Kind != "access" || !s.now().Before(t.Expires) {
-			return errMissing
+			return ErrMissing
 		}
 		g, e := tx.Get("family:" + t.Family)
 		if e != nil {
 			return e
 		}
 		if g.Kind != "family" || g.Revoked || !s.now().Before(g.Expires) || g.Resource != s.resource() || !s.allowedScope(g.Email, g.Scope) {
-			return errMissing
+			return ErrMissing
 		}
 		identity = Identity{Email: g.Email, Subject: g.Subject, Role: s.role(g.Email), Scope: g.Scope}
 		return nil
@@ -637,7 +614,7 @@ func (s *Server) protected(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, err := s.authenticate(r.Context(), parts[1])
-	if errors.Is(err, errMissing) {
+	if errors.Is(err, ErrMissing) {
 		s.challenge(w)
 		return
 	}

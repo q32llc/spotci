@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	"cloud.google.com/go/datastore"
 	"github.com/q32llc/spotci/internal/contract"
+	records "github.com/q32llc/spotci/internal/state"
 )
 
 type jobFilter struct {
@@ -35,8 +35,8 @@ func (f jobFilter) matches(j contract.Job) bool {
 // Each filter combination has a key-ordered index scoped to the installation.
 // These small index entities allow bounded range queries without composite
 // index deployment or reading historical job payloads to find matches.
-func (s *Datastore) jobIndexKeys(j contract.Job) map[string]*datastore.Key {
-	keys := make(map[string]*datastore.Key, 16)
+func (s *RecordStore) jobIndexKeys(j contract.Job) map[string]records.Key {
+	keys := make(map[string]records.Key, 16)
 	for mask := 0; mask < 16; mask++ {
 		f := jobFilter{}
 		if mask&1 != 0 {
@@ -52,18 +52,17 @@ func (s *Datastore) jobIndexKeys(j contract.Job) map[string]*datastore.Key {
 			f.status = j.Status
 		}
 		name := fmt.Sprintf("%s%020d", f.prefix(), j.ID)
-		keys[name] = datastore.NameKey("SpotCIJobIndex", name, s.poolKey())
+		keys[name] = records.Key{Kind: "SpotCIJobIndex", Name: name}
 	}
 	return keys
 }
 
-func (s *Datastore) indexJob(tx *datastore.Transaction, job contract.Job) error {
+func (s *RecordStore) indexJob(tx records.Transaction, job contract.Job) error {
 	keys := s.jobIndexKeys(job)
-	var r record
-	err := tx.Get(s.jobKey(job.ID), &r)
+	data, err := tx.Get(s.jobKey(job.ID))
 	if err == nil {
 		var old contract.Job
-		if err = json.Unmarshal(r.Data, &old); err != nil {
+		if err = json.Unmarshal(data, &old); err != nil {
 			return err
 		}
 		for name, key := range s.jobIndexKeys(old) {
@@ -73,11 +72,11 @@ func (s *Datastore) indexJob(tx *datastore.Transaction, job contract.Job) error 
 				return err
 			}
 		}
-	} else if !errors.Is(err, datastore.ErrNoSuchEntity) {
+	} else if !errors.Is(err, records.ErrNotFound) {
 		return err
 	}
 	for _, key := range keys {
-		if _, err := tx.Put(key, &record{}); err != nil {
+		if err := tx.Put(key, nil); err != nil {
 			return err
 		}
 	}
@@ -86,73 +85,58 @@ func (s *Datastore) indexJob(tx *datastore.Transaction, job contract.Job) error 
 
 // Legacy C1 jobs stored only a JSON blob. Backfill in bounded resumable
 // batches. Index the latest records transactionally with the checkpoint.
-func (s *Datastore) ensureHistoryIndex(ctx context.Context) error {
+func (s *RecordStore) ensureHistoryIndex(ctx context.Context) error {
 	s.migrationMu.Lock()
 	defer s.migrationMu.Unlock()
 	if s.migrated {
 		return nil
 	}
-	marker := datastore.NameKey("SpotCIReadModel", "job-index-v1", s.poolKey())
+	marker := records.Key{Kind: "SpotCIReadModel", Name: "job-index-v1"}
 	for {
-		var r record
-		err := s.client.Get(ctx, marker, &r)
-		if err == nil && len(r.Data) == 0 {
-			s.migrated = true
-			return nil
-		}
-		if err != nil && !errors.Is(err, datastore.ErrNoSuchEntity) {
-			return err
-		}
-		previous := string(r.Data)
-		q := datastore.NewQuery("SpotCIJob").Ancestor(s.poolKey()).Order("__key__").Limit(20).KeysOnly()
-		if previous != "" {
-			q = q.FilterField("__key__", ">", datastore.NameKey("SpotCIJob", previous, s.poolKey()))
-		}
-		keys, err := s.client.GetAll(ctx, q, nil)
-		if err != nil {
-			return err
-		}
-		_, err = s.client.RunInTransaction(ctx, func(tx *datastore.Transaction) error {
-			var checkpoint record
-			err := tx.Get(marker, &checkpoint)
-			if err != nil && !errors.Is(err, datastore.ErrNoSuchEntity) {
-				return err
-			}
-			if (err == nil && len(checkpoint.Data) == 0) || string(checkpoint.Data) != previous {
+		done := false
+		err := s.backend.Update(ctx, func(tx records.Transaction) error {
+			done = false
+			previous, err := tx.Get(marker)
+			if err == nil && len(previous) == 0 {
+				done = true
 				return nil
 			}
-			if len(keys) > 0 {
-				rs := make([]record, len(keys))
-				if err := tx.GetMulti(keys, rs); err != nil {
+			if err != nil && !errors.Is(err, records.ErrNotFound) {
+				return err
+			}
+			rows, err := tx.Scan(records.Range{Kind: "SpotCIJob", Lower: string(previous), After: true, Limit: 4})
+			if err != nil {
+				return err
+			}
+			for _, row := range rows {
+				var job contract.Job
+				if err := json.Unmarshal(row.Data, &job); err != nil {
 					return err
 				}
-				var indices []*datastore.Key
-				for _, r := range rs {
-					var job contract.Job
-					if err := json.Unmarshal(r.Data, &job); err != nil {
+				for _, key := range s.jobIndexKeys(job) {
+					if err := tx.Put(key, nil); err != nil {
 						return err
 					}
-					for _, key := range s.jobIndexKeys(job) {
-						indices = append(indices, key)
-					}
 				}
-				if _, err := tx.PutMulti(indices, make([]record, len(indices))); err != nil {
-					return err
-				}
-				checkpoint.Data = []byte(keys[len(keys)-1].Name)
-			} else {
-				checkpoint.Data = nil
 			}
-			_, err = tx.Put(marker, &checkpoint)
-			return err
+			var checkpoint []byte
+			if len(rows) > 0 {
+				checkpoint = []byte(rows[len(rows)-1].Key.Name)
+			} else {
+				done = true
+			}
+			return tx.Put(marker, checkpoint)
 		})
 		if err != nil {
 			return err
 		}
+		if done {
+			s.migrated = true
+			return nil
+		}
 	}
 }
-
-func (s *Datastore) ListJobs(ctx context.Context, f jobFilter, limit int, before int64) ([]contract.Job, error) {
+func (s *RecordStore) ListJobs(ctx context.Context, f jobFilter, limit int, before int64) ([]contract.Job, error) {
 	if err := s.ensureHistoryIndex(ctx); err != nil {
 		return nil, err
 	}
@@ -161,90 +145,69 @@ func (s *Datastore) ListJobs(ctx context.Context, f jobFilter, limit int, before
 	if before > 0 {
 		upper = fmt.Sprintf("%s%020d", prefix, before)
 	}
-	key := func(name string) *datastore.Key { return datastore.NameKey("SpotCIJobIndex", name, s.poolKey()) }
-	q := datastore.NewQuery("SpotCIJobIndex").Ancestor(s.poolKey()).
-		FilterField("__key__", ">=", key(prefix)).FilterField("__key__", "<", key(upper)).
-		Order("-__key__").Limit(limit).KeysOnly()
 	var out []contract.Job
-	_, err := s.client.RunInTransaction(ctx, func(tx *datastore.Transaction) error {
-		indices, err := s.client.GetAll(ctx, q.Transaction(tx), nil)
+	err := s.backend.Read(ctx, func(tx records.Reader) error {
+		indices, err := tx.Scan(records.Range{Kind: "SpotCIJobIndex", Lower: prefix, Upper: upper, Descending: true, KeysOnly: true, Limit: limit})
 		if err != nil {
 			return err
 		}
-		keys := make([]*datastore.Key, len(indices))
+		keys := make([]records.Key, len(indices))
 		for i, index := range indices {
-			id, err := strconv.ParseInt(strings.TrimPrefix(index.Name, prefix), 10, 64)
+			id, err := strconv.ParseInt(strings.TrimPrefix(index.Key.Name, prefix), 10, 64)
 			if err != nil {
 				return err
 			}
 			keys[i] = s.jobKey(id)
 		}
 		out = make([]contract.Job, len(keys))
-		if len(keys) == 0 {
-			return nil
-		}
-		rs := make([]record, len(keys))
-		if err := tx.GetMulti(keys, rs); err != nil {
+		rows, err := tx.GetMany(keys)
+		if err != nil {
 			return err
 		}
-		for i, r := range rs {
-			if err := json.Unmarshal(r.Data, &out[i]); err != nil {
+		for i, row := range rows {
+			if err := json.Unmarshal(row, &out[i]); err != nil {
 				return err
 			}
 		}
 		return nil
-	}, datastore.ReadOnly)
+	})
 	return out, err
 }
-
-func (s *Datastore) ReadPool(ctx context.Context) (poolView, error) {
+func (s *RecordStore) ReadPool(ctx context.Context) (poolView, error) {
 	var v poolView
-	_, err := s.client.RunInTransaction(ctx, func(tx *datastore.Transaction) error {
-		var r record
-		if err := tx.Get(s.poolKey(), &r); err != nil {
-			if errors.Is(err, datastore.ErrNoSuchEntity) {
-				v = poolView{}
-				return nil
-			}
-			return err
-		}
+	err := s.backend.Read(ctx, func(tx records.Reader) error {
 		var st state
-		if err := json.Unmarshal(r.Data, &st); err != nil {
+		err := decodeRecord(tx, s.poolKey(), &st)
+		if errors.Is(err, ErrNotFound) {
+			v = poolView{}
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		v = viewState(st)
-		keys := make([]*datastore.Key, 0, len(st.Active))
+		keys := make([]records.Key, 0, len(st.Active))
 		for id := range st.Active {
 			keys = append(keys, s.jobKey(id))
 		}
-		rs := make([]record, len(keys))
-		if len(keys) > 0 {
-			if err := tx.GetMulti(keys, rs); err != nil {
-				return err
-			}
+		rows, err := tx.GetMany(keys)
+		if err != nil {
+			return err
 		}
-		for _, r := range rs {
+		for _, row := range rows {
 			var job contract.Job
-			if err := json.Unmarshal(r.Data, &job); err != nil {
+			if err := json.Unmarshal(row, &job); err != nil {
 				return err
 			}
 			v.Active = append(v.Active, job)
 		}
 		return nil
-	}, datastore.ReadOnly)
+	})
 	return v, err
 }
-
-func (s *Datastore) ReadWorker(ctx context.Context, id string) (worker, error) {
-	var r record
-	if err := s.client.Get(ctx, s.workerKey(id), &r); err != nil {
-		if errors.Is(err, datastore.ErrNoSuchEntity) {
-			return worker{}, ErrNotFound
-		}
-		return worker{}, err
-	}
+func (s *RecordStore) ReadWorker(ctx context.Context, id string) (worker, error) {
 	var w worker
-	err := json.Unmarshal(r.Data, &w)
+	err := s.readRecord(ctx, s.workerKey(id), &w)
 	return w, err
 }
 
@@ -282,24 +245,23 @@ func (s *MemoryStore) ReadWorker(_ context.Context, id string) (worker, error) {
 	return s.records.GetWorker(id)
 }
 
-func (s *Datastore) ListWorkers(ctx context.Context, limit int, before string) ([]worker, error) {
-	q := datastore.NewQuery("SpotCIWorker").Ancestor(s.poolKey()).Order("-__key__").Limit(limit)
-	if before != "" {
-		q = q.FilterField("__key__", "<", s.workerKey(before))
-	}
-	var rs []record
-	_, err := s.client.GetAll(ctx, q, &rs)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]worker, len(rs))
-	for i, r := range rs {
-		if err := json.Unmarshal(r.Data, &out[i]); err != nil {
-			return nil, err
+func (s *RecordStore) ListWorkers(ctx context.Context, limit int, before string) ([]worker, error) {
+	var out []worker
+	err := s.backend.Read(ctx, func(tx records.Reader) error {
+		rows, err := tx.Scan(records.Range{Kind: "SpotCIWorker", Upper: before, Descending: true, Limit: limit})
+		if err != nil {
+			return err
 		}
-		out[i].Phase = "retired"
-	}
-	return out, nil
+		out = make([]worker, len(rows))
+		for i, row := range rows {
+			if err := json.Unmarshal(row.Data, &out[i]); err != nil {
+				return err
+			}
+			out[i].Phase = "retired"
+		}
+		return nil
+	})
+	return out, err
 }
 
 func (s *MemoryStore) ListWorkers(_ context.Context, limit int, before string) ([]worker, error) {

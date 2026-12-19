@@ -10,34 +10,29 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	"github.com/q32llc/spotci/internal/contract"
+	awsboot "github.com/q32llc/spotci/internal/providers/aws/boot"
+	gcpboot "github.com/q32llc/spotci/internal/providers/gcp/boot"
+	"github.com/q32llc/spotci/internal/worker"
 )
 
-const (
-	metadataURL = "http://metadata.google.internal/computeMetadata/v1/"
-	generation  = 1
-	retryDelay  = 3 * time.Second
-)
+const retryDelay = 3 * time.Second
 
 var errControllerBusy = errors.New("controller lease busy")
 
 type supervisor struct {
 	client        *http.Client
-	metadataBase  string
-	controllerURL string
-	instanceID    string
-	instanceName  string
+	boot          worker.Boot
+	identity      worker.Identity
 	journal       string
 	launch        func(context.Context, string) error
 	metricsSource func() (metricSnapshot, error)
@@ -45,57 +40,23 @@ type supervisor struct {
 	prepare       func(context.Context) (executionPreparation, error)
 }
 
-func (s *supervisor) metadata(ctx context.Context, path string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.metadataBase+path, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Metadata-Flavor", "Google")
-	resp, err := s.client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("metadata HTTP %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	return strings.TrimSpace(string(body)), err
-}
-
 func (s *supervisor) identify(ctx context.Context) error {
-	var err error
-	s.instanceID, err = s.metadata(ctx, "instance/id")
+	id, err := s.boot.Discover(ctx)
 	if err != nil {
 		return err
 	}
-	s.instanceName, err = s.metadata(ctx, "instance/name")
-	if err != nil {
+	if err = id.Validate(); err != nil {
 		return err
 	}
-	s.controllerURL, err = s.metadata(ctx, "instance/attributes/spotci-controller-url")
-	if err != nil {
-		return err
-	}
-	target, err := url.Parse(s.controllerURL)
-	if err != nil || target.Scheme != "https" || target.Host == "" || target.User != nil || target.Path != "" || target.RawQuery != "" || target.Fragment != "" {
-		return errors.New("invalid controller URL in instance metadata")
-	}
-	if s.instanceID == "" || s.instanceName == "" {
-		return errors.New("missing instance identity")
-	}
+	s.identity = id
 	return nil
 }
 
 func (s *supervisor) event(ctx context.Context, kind string) (contract.WorkerResponse, error) {
 	var out contract.WorkerResponse
-	token, err := s.metadata(ctx, "instance/service-accounts/default/identity?format=full&audience="+url.QueryEscape(s.controllerURL))
-	if err != nil {
-		return out, err
-	}
 	workerEvent := contract.WorkerEvent{
-		InstanceID: s.instanceID, InstanceName: s.instanceName,
-		Generation: generation, Kind: kind,
+		InstanceID: s.identity.InstanceID, InstanceName: s.identity.InstanceName,
+		Generation: s.identity.Generation, Kind: kind,
 	}
 	if kind == "heartbeat" || kind == "exit" || kind == "interrupted" {
 		workerEvent.Metrics = s.metrics
@@ -104,13 +65,14 @@ func (s *supervisor) event(ctx context.Context, kind string) (contract.WorkerRes
 	if err != nil {
 		return out, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.controllerURL+contract.WorkerPath, bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.identity.ControllerURL+contract.WorkerPath, bytes.NewReader(body))
 	if err != nil {
 		return out, err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("X-SpotCI-Identity", token)
 	req.Header.Set("Content-Type", "application/json")
+	if err = s.boot.Authorize(ctx, req); err != nil {
+		return out, err
+	}
 	resp, err := s.client.Do(req)
 	if err != nil {
 		return out, err
@@ -125,7 +87,7 @@ func (s *supervisor) event(ctx context.Context, kind string) (contract.WorkerRes
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
 		return out, fmt.Errorf("invalid %s response", kind)
 	}
-	if out.Generation != generation {
+	if out.Generation != s.identity.Generation {
 		return out, errors.New("controller returned wrong generation")
 	}
 	return out, nil
@@ -352,12 +314,29 @@ func launchRunnerWithEnv(ctx context.Context, jit string, account *user.User, ui
 	return nil
 }
 
+func selectBoot(client *http.Client, name string) (worker.Boot, error) {
+	switch name {
+	case "", "gcp":
+		return gcpboot.New(client, gcpboot.MetadataURL), nil
+	case "aws":
+		return awsboot.New(client, os.Getenv("SPOTCI_CONTROLLER_URL"), os.Getenv("SPOTCI_CONTROLLER_REGION")), nil
+	default:
+		return nil, fmt.Errorf("unsupported worker provider %q", name)
+	}
+}
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	boot, err := selectBoot(client, os.Getenv("SPOTCI_WORKER_PROVIDER"))
+	if err != nil {
+		log.Print(err)
+		return
+	}
 	s := supervisor{
-		client:        &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
-		metadataBase:  metadataURL,
+		client:        client,
+		boot:          boot,
 		journal:       "/var/lib/spotci-supervisor/claim-attempted",
 		prepare:       prepareVMExecution,
 		metricsSource: readCPUMemory,
@@ -372,6 +351,7 @@ func main() {
 			return
 		}
 	}
+	go s.boot.WatchInterruption(ctx, cancel)
 	if os.Getenv("SPOTCI_SHARED_CONTAINER_HOST") == "1" {
 		if err := s.runSharedHost(ctx); err != nil {
 			log.Printf("container host stopped: %v", err)

@@ -54,6 +54,8 @@ The CLI and MCP can inspect jobs, explain queues, review worker sizing, collect 
 - [Install SpotCI from source](docs/install.md)
 - [Connect an agent and operate CI](docs/agent/README.md)
 - [Inspect jobs and authenticate the CLI](docs/job-lookup.md)
+- [Estimate and measure total CI costs](docs/costs.md)
+- [Add a runner provider](docs/providers.md)
 - [Disposable VMs and isolated container execution](docs/executors.md)
 - [Signed release format, upgrades, rollback and diagnostics](docs/release-install.md)
 

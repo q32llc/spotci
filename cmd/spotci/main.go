@@ -15,13 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/q32llc/spotci/internal/jobclient"
 )
 
 const usage = `SpotCI operations
 
 Usage:
+  spotci install|upgrade|rollback|uninstall --provider aws --config PATH [--apply]
   spotci auth login --client-id-file PATH [--auth-file PATH] [--url URL]
   spotci jobs get <GitHub job ID> [--json] [--url URL] [--account EMAIL]
   spotci whoami | doctor | fleet [--profile NAME] [--json]
@@ -30,6 +29,8 @@ Usage:
   spotci jobs sizing JOB_ID [--json]
   spotci runners list | pools list
   spotci diagnostics collect | inspect | regenerate
+  spotci costs template --provider aws --region REGION
+  spotci costs report --input PATH [--json]
   spotci operations preview KIND TARGET [--limit N --duration-seconds N] [--generation N] [--size SIZE_ID]
   spotci operations commit INTENT --idempotency-key KEY --confirm
   spotci operations get ID | audit list
@@ -39,11 +40,13 @@ SPOTCI_URL sets the installation origin. Sign in once with spotci auth login.
 SPOTCI_AUTH_FILE selects the local credentials. SPOTCI_ID_TOKEN overrides
 the stored identity for one command. Without stored credentials, use gcloud.
 SPOTCI_GCLOUD selects the gcloud executable.
+AWS installations use --provider aws, --aws-profile, --aws-role and --aws-region.
 `
 
 type config struct {
-	url, account, authFile, profile string
-	json, stdio                     bool
+	url, account, authFile, profile          string
+	provider, awsProfile, awsRole, awsRegion string
+	json, stdio                              bool
 }
 
 func main() {
@@ -61,8 +64,15 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	if len(args) >= 2 && args[0] == "auth" && args[1] == "login" {
 		return login(args[2:], os.Stderr)
 	}
+	if args[0] == "costs" {
+		return costCommand(args[1:], out, in)
+	}
 	if args[0] == "diagnostics" {
 		return diagnosticCommand(args[1:], out)
+	}
+	switch args[0] {
+	case "install", "upgrade", "rollback", "uninstall":
+		return installationCommand(args[0], args[1:], out, in)
 	}
 	path := ""
 	rest := args[1:]
@@ -153,6 +163,10 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	var cfg config
 	flags := flag.NewFlagSet("spotci", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
+	flags.StringVar(&cfg.provider, "provider", os.Getenv("SPOTCI_PROVIDER"), "installation provider")
+	flags.StringVar(&cfg.awsProfile, "aws-profile", os.Getenv("AWS_PROFILE"), "AWS credential profile")
+	flags.StringVar(&cfg.awsRole, "aws-role", os.Getenv("SPOTCI_AWS_OPERATOR_ROLE"), "AWS operator role")
+	flags.StringVar(&cfg.awsRegion, "aws-region", os.Getenv("AWS_REGION"), "AWS API region")
 	flags.StringVar(&cfg.url, "url", os.Getenv("SPOTCI_URL"), "installation URL")
 	flags.StringVar(&cfg.account, "account", os.Getenv("SPOTCI_ACCOUNT"), "gcloud identity")
 	flags.StringVar(&cfg.authFile, "auth-file", os.Getenv("SPOTCI_AUTH_FILE"), "local operator credentials")
@@ -183,11 +197,10 @@ func run(args []string, out io.Writer, in io.Reader) error {
 	if err := cfg.loadProfile(); err != nil {
 		return err
 	}
-	api, err := jobclient.New(cfg.url, cfg.token)
+	api, err := cfg.api(context.Background())
 	if err != nil {
 		return err
 	}
-	api.ExpectAccount(cfg.account)
 	if mcp {
 		if !cfg.stdio {
 			return errors.New("use --stdio for the local MCP server")
