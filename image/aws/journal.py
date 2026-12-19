@@ -24,7 +24,7 @@ class Journal:
 
     def reset(self):
         self.data.update(token=uuid.uuid4().hex, network=False, bucket=False, uploaded=False,
-                         launched=False, imaging=False, signed=False, cleaned=False, discarded=False)
+                         launched=False, imaging=False, signed=False, cleaned=False, discarded=False, status=False)
         self.data.pop('version', None)
         self.save()
 

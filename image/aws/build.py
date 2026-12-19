@@ -17,6 +17,7 @@ import hashlib
 
 from journal import Journal
 from resources import BuilderResources, absent
+from status import status_url, read_status
 
 ROOT = Path(__file__).resolve().parents[2]
 FILES = ('provision.sh', 'sanitize.sh', 'runner.env', 'spotci-supervisor.service',
@@ -107,7 +108,7 @@ def wait_until(description, timeout, check):
         time.sleep(5)
 
 
-def wait_for_builder(aws, instance, sha):
+def wait_for_builder(aws, instance, sha, observe_status=None):
     marker = 'SPOTCI_IMAGE_BUILD_SUCCESS ' + sha
     stopped_at = None
     last_step = ''
@@ -130,6 +131,19 @@ def wait_for_builder(aws, instance, sha):
             raise RuntimeError('Builder terminated before image capture')
         if state == 'stopped' and stopped_at is None:
             stopped_at = time.monotonic()
+        if observe_status is not None:
+            observed = observe_status()
+            if observed is not None:
+                if observed['step'] != last_step:
+                    last_step = observed['step']
+                    print('Worker image build: ' + last_step, file=sys.stderr, flush=True)
+                if observed['state'] == 'failed':
+                    diagnostics = [re.sub(r'https?://\S+', '<url>', line)[:200] for line in observed.get('diagnostics', [])[-12:]]
+                    raise RuntimeError('Worker provisioning failed in ' + observed['step'] +
+                                       f" (exit {observed.get('exit_code')})" +
+                                       ('\n' + '\n'.join(diagnostics) if diagnostics else ''))
+                if observed['state'] == 'success' and state == 'stopped':
+                    return True
         try:
             console = aws.call('ec2', 'get-console-output', '--latest', '--instance-id', instance,
                                '--query', 'Output', output='text')
@@ -151,6 +165,8 @@ def wait_for_builder(aws, instance, sha):
             return True
         if re.search(r'Failed to run module scripts_user|Running module scripts_user .* failed', console):
             raise RuntimeError('cloud-init user script failed' + (f' during {last_step}' if last_step else ''))
+        if re.search(r'spotci-image-builder\.service: Failed with result|Failed to start .*spotci-image-builder', console):
+            raise RuntimeError('Detached image builder service failed' + (f' during {last_step}' if last_step else ''))
         if stopped_at is not None and time.monotonic() - stopped_at >= 90:
             raise RuntimeError('Builder stopped without a matching success marker')
         return False
@@ -232,6 +248,9 @@ def cleanup_build(aws, args, journal):
                 if state['uploaded']:
                     cleanup_bundle(aws, args.account, bucket, key, state.get('version'))
                     journal.mark(uploaded=False)
+                if state.get('status'):
+                    cleanup_bundle(aws, args.account, bucket, 'spotci-build/' + journal.token + '/status.json', None)
+                    journal.mark(status=False)
                 if state['bucket']:
                     resources.cleanup_bucket()
                     journal.mark(bucket=False)
@@ -255,6 +274,24 @@ def signed_image(aws, args, destination, revision):
                           args.account, args.region, revision)
     validate_image(aws, manifest)
     return manifest['image_id']
+
+
+def make_userdata(startup, url, sha, put_url):
+    # Cloud-init only schedules a detached service. It never opens the serial
+    # tty or owns the process running apt and image provisioning.
+    script = startup.read_text().split('\n', 1)[1]
+    body = ('#!/bin/bash\nset -euo pipefail\numask 077\n'
+            "cat >/run/spotci-image-builder.sh <<'SPOTCI_IMAGE_BUILD_EOF'\n#!/bin/bash\n"
+            'BUNDLE_URL=' + shlex.quote(url) + '\nBUNDLE_SHA=' + shlex.quote(sha) +
+            '\nSTATUS_PUT_URL=' + shlex.quote(put_url) + '\n' + script +
+            '\nSPOTCI_IMAGE_BUILD_EOF\n'
+            'chmod 0700 /run/spotci-image-builder.sh\n'
+            'systemd-run --unit=spotci-image-builder --property=Type=oneshot '
+            '--property=TimeoutStartSec=1800 --property=StandardOutput=journal+console '
+            '--property=StandardError=journal+console --no-block /bin/bash /run/spotci-image-builder.sh\n')
+    if len(body.encode()) > 16384:
+        raise ValueError('Builder user data exceeds the EC2 size limit')
+    return body
 
 
 def provision(aws, args, destination, revision, root_device, journal, released=None):
@@ -286,10 +323,11 @@ def provision(aws, args, destination, revision, root_device, journal, released=N
             journal.mark(version=upload.get('VersionId'))
             url = aws.call('s3', 'presign', f's3://{bucket}/{key}',
                            '--expires-in', '3600', output='text')
+            status_key = 'spotci-build/' + token + '/status.json'
+            journal.mark(status=True)
+            put_url = status_url(aws, bucket, status_key)
             userdata = directory / 'userdata.sh'
-            script = startup.read_text().split('\n', 1)[1]
-            userdata.write_text('#!/bin/bash\nBUNDLE_URL=' + shlex.quote(url) +
-                                '\nBUNDLE_SHA=' + shlex.quote(sha) + '\n' + script)
+            userdata.write_text(make_userdata(startup, url, sha, put_url))
             mapping = [{'DeviceName': root_device, 'Ebs': {
                 'VolumeSize': 20, 'VolumeType': 'gp3', 'Encrypted': True, 'DeleteOnTermination': True}}]
             journal.mark(launched=True)
@@ -304,7 +342,13 @@ def provision(aws, args, destination, revision, root_device, journal, released=N
                             '--tag-specifications',
                             f'ResourceType=instance,Tags=[{{Key=spotci-build,Value={token}}}]')
             instance = data['Instances'][0]['InstanceId']
-            wait_for_builder(aws, instance, sha)
+            def observe():
+                observed = read_status(aws, args.account, bucket, status_key, directory / 'status.json', sha)
+                if observed is not None:
+                    (destination / 'builder-status.json').write_text(json.dumps(observed, indent=2) + '\n')
+                return observed
+
+            wait_for_builder(aws, instance, sha, observe)
             journal.mark(imaging=True)
             image_id = create_image(aws, instance, token, revision)
             if args.retain_ami:

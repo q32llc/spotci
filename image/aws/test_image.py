@@ -7,14 +7,45 @@ import unittest
 from unittest.mock import Mock
 import tarfile
 from argparse import Namespace
+from datetime import datetime, timezone
 
-from build import validate_base, cleanup_instance, cleanup_bundle, cleanup_build, released_bundle, wait_for_builder
+from build import validate_base, cleanup_instance, cleanup_bundle, cleanup_build, released_bundle, wait_for_builder, make_userdata
 from journal import Journal
 from resources import BuilderResources
+from status import presign_put
 from verify import verify, validate_image
 
 
 class ImageTests(unittest.TestCase):
+    def test_put_presign_matches_aws_sdk(self):
+        # Fixed fixture cross-checked with the AWS SDK v2 PresignHTTP signer.
+        url = presign_put({'AccessKeyId': 'EXAMPLE', 'SecretAccessKey': 'fake-secret',
+                           'SessionToken': 'fake/session+token'},
+                          'us-east-1', 'example', 'status.json',
+                          datetime(2026, 12, 19, tzinfo=timezone.utc))
+        self.assertIn('X-Amz-Security-Token=fake%2Fsession%2Btoken', url)
+        self.assertTrue(url.endswith('X-Amz-Signature=84ca1f0d5cda31403df00d141546d6ffbb1026385b3f2b0eacfa82458fd04f31'))
+        self.assertNotIn('fake-secret', url)
+
+    def test_detached_userdata_and_durable_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            startup = Path(__file__).with_name('builder-startup.sh')
+            userdata = path / 'userdata.sh'
+            userdata.write_text(make_userdata(startup, 'https://example.com/bundle', 'sha',
+                                               'https://example.com/status?token=fixture'))
+            subprocess.run(['bash', '-n', str(userdata)], check=True)
+            self.assertIn('systemd-run --unit=spotci-image-builder', userdata.read_text())
+            self.assertNotIn('exec 3>/dev/ttyS0', userdata.read_text())
+        aws = Mock()
+        aws.call.side_effect = ['running']
+        status = {'step': 'apt_update', 'state': 'failed', 'exit_code': 100,
+                  'diagnostics': ['apt failed https://example.com/?signature=fixture']}
+        with self.assertRaises(RuntimeError) as failure:
+            wait_for_builder(aws, 'i-abc', 'sha', lambda: status)
+        self.assertIn('apt_update (exit 100)', str(failure.exception))
+        self.assertNotIn('signature=fixture', str(failure.exception))
+
     def test_terminal_builder_failure_and_redacted_step(self):
         aws = Mock()
         aws.call.side_effect = ['running', 'SPOTCI_IMAGE_BUILD_STEP apt_update\n'

@@ -58,7 +58,7 @@ def package_aws(args):
                      'aws_cost_usage.py', 'aws_cost_metrics.py', 'aws_cost_workers.py'):
             shutil.copy2(source / 'scripts' / name, payload / 'scripts' / name)
         (payload / 'image/aws').mkdir(parents=True)
-        for name in ('build.py', 'verify.py', 'README.md', 'resources.py', 'journal.py', 'builder-startup.sh'):
+        for name in ('build.py', 'verify.py', 'README.md', 'resources.py', 'journal.py', 'status.py', 'builder-startup.sh'):
             shutil.copy2(source / 'image/aws' / name, payload / 'image/aws' / name)
         shutil.copy2(source / 'docs/aws-install.md', payload / 'README.md')
         (payload / 'docs').mkdir()
