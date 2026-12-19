@@ -28,6 +28,7 @@ import (
 const retryDelay = 3 * time.Second
 
 var errControllerBusy = errors.New("controller lease busy")
+var errSupervisorActive = errors.New("supervisor already running")
 
 type supervisor struct {
 	client        *http.Client
@@ -115,6 +116,27 @@ func markClaim(path string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
+// A second local supervisor must not retire a worker whose original process
+// still owns the journal and may be executing a job. A stale journal without
+// a live owner remains grounds for retirement.
+func lockSupervisor(journal string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(journal), 0700); err != nil {
+		return nil, err
+	}
+	file, err := os.OpenFile(journal+".lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		file.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errSupervisorActive
+		}
+		return nil, err
+	}
+	return file, nil
+}
+
 func pause(ctx context.Context, duration time.Duration) bool {
 	timer := time.NewTimer(duration)
 	defer timer.Stop()
@@ -142,6 +164,14 @@ func (s *supervisor) retire(kind string) {
 }
 
 func (s *supervisor) run(ctx context.Context) error {
+	lock, err := lockSupervisor(s.journal)
+	if err != nil {
+		if !errors.Is(err, errSupervisorActive) {
+			s.retire("exit")
+		}
+		return err
+	}
+	defer lock.Close()
 	if err := markClaim(s.journal); err != nil {
 		s.retire("exit")
 		if errors.Is(err, os.ErrExist) {
@@ -159,8 +189,12 @@ func (s *supervisor) run(ctx context.Context) error {
 	for {
 		response, err := s.event(ctx, "boot")
 		if err == nil {
-			if response.Action == "retire" {
+			switch response.Action {
+			case "retire":
 				return nil
+			case "wait":
+			default:
+				return errors.New("unknown boot action")
 			}
 			break
 		}
@@ -193,7 +227,7 @@ func (s *supervisor) run(ctx context.Context) error {
 			if response.JIT == "" || response.RunnerName == "" {
 				return errors.New("empty runner registration")
 			}
-			return s.execute(ctx, response.JIT)
+			return s.execute(ctx, response.JIT, 15*time.Second)
 		default:
 			return errors.New("unknown worker action")
 		}
@@ -206,7 +240,7 @@ type executionPreparation struct {
 	cleanup func()
 }
 
-func (s *supervisor) execute(ctx context.Context, jit string) error {
+func (s *supervisor) execute(ctx context.Context, jit string, heartbeatInterval time.Duration) error {
 	launch, metricsSource := s.launch, s.metricsSource
 	if s.prepare != nil {
 		prepared, err := s.prepare(ctx)
@@ -237,7 +271,7 @@ func (s *supervisor) execute(ctx context.Context, jit string) error {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- launch(runnerCtx, jit) }()
-	ticker := time.NewTicker(15 * time.Second)
+	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -359,6 +393,10 @@ func main() {
 		return
 	}
 	if err := s.run(ctx); err != nil {
+		if errors.Is(err, errSupervisorActive) {
+			log.Print(err)
+			return
+		}
 		log.Printf("worker retired: %v", err)
 	}
 	// Pool reconciliation removes the spent VM. Keep this service parked so a

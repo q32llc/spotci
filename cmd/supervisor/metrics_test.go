@@ -73,7 +73,7 @@ func TestPreparationCgroupLifetimeIncludesFinalSample(t *testing.T) {
 			cleaned = true
 		}}, nil
 	}}
-	if err := s.execute(context.Background(), "fixture"); err != nil || !cleaned || s.metrics == nil || !s.metrics.Complete {
+	if err := s.execute(context.Background(), "fixture", time.Minute); err != nil || !cleaned || s.metrics == nil || !s.metrics.Complete {
 		t.Fatalf("prepared measurement failed: %+v %v", s.metrics, err)
 	}
 }

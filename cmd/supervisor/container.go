@@ -268,11 +268,17 @@ finish:
 }
 
 func (s *supervisor) runSharedHost(ctx context.Context) error {
+	journal := "/var/lib/spotci-executor/host-journal"
+	lock, err := lockSupervisor(filepath.Join(journal, "owner"))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	runtime, err := executor.NewDocker(s.identity.InstanceID)
 	if err != nil {
 		return err
 	}
-	host := &sharedHost{supervisor: s, runtime: runtime, journal: "/var/lib/spotci-executor/host-journal", slots: map[string]executor.Handle{}, active: map[string]bool{}}
+	host := &sharedHost{supervisor: s, runtime: runtime, journal: journal, slots: map[string]executor.Handle{}, active: map[string]bool{}}
 	if err = host.recover(ctx); err != nil {
 		return err
 	}

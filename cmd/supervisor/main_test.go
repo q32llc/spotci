@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/q32llc/spotci/internal/contract"
 	gcpboot "github.com/q32llc/spotci/internal/providers/gcp/boot"
@@ -254,5 +255,129 @@ func TestDefiniteClaimRefusalAndRetirementDeliveryRetried(t *testing.T) {
 	if *launches != 1 || claimRefusals != 1 || exitFailures != 1 ||
 		!reflect.DeepEqual(*events, []string{"boot", "claim", "claim", "exit", "exit"}) {
 		t.Fatalf("unexpected retry lifecycle: launches=%d events=%v", *launches, *events)
+	}
+}
+
+// Holding the active lock proves the original process may still be running.
+// A concurrent process must never notify the controller of an exit on its behalf.
+func TestConcurrentSupervisorDoesNotRetireActiveRunner(t *testing.T) {
+	s, events, _ := fakeSupervisor(t, http.StatusOK, contract.WorkerResponse{Generation: 1, Action: "run", JIT: "jit-token", RunnerName: "runner-1"})
+	s.launch = func(ctx context.Context, _ string) error {
+		second := *s
+		if err := second.run(ctx); !errors.Is(err, errSupervisorActive) {
+			t.Errorf("concurrent supervisor was not rejected by lock: %v", err)
+		}
+		return nil
+	}
+	if err := s.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(*events, []string{"boot", "claim", "exit"}) {
+		t.Fatalf("second supervisor issued controller requests: %v", *events)
+	}
+	// The lock leaves behind the durable attempt journal. A later restart
+	// still retires, without asking GitHub for a second registration.
+	if err := s.run(context.Background()); err == nil {
+		t.Fatal("restart accepted despite previous claim")
+	}
+	if !reflect.DeepEqual(*events, []string{"boot", "claim", "exit", "exit"}) {
+		t.Fatalf("restart did not retire the spent VM: %v", *events)
+	}
+}
+
+func TestIdleWorkerRetirementBeforeRegistration(t *testing.T) {
+	for _, event := range []string{"boot", "claim"} {
+		t.Run(event, func(t *testing.T) {
+			s, events, launches := fakeSupervisor(t, http.StatusOK, contract.WorkerResponse{Generation: 1, Action: "retire"})
+			if event == "boot" {
+				base := s.client.Transport
+				s.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					response, err := base.RoundTrip(r)
+					if err == nil && r.URL.Path == contract.WorkerPath && reflect.DeepEqual(*events, []string{"boot"}) {
+						response.Body.Close()
+						rec := httptest.NewRecorder()
+						json.NewEncoder(rec).Encode(contract.WorkerResponse{Generation: 1, Action: "retire"})
+						return rec.Result(), nil
+					}
+					return response, err
+				})
+			}
+			if err := s.run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"boot", "claim", "exit"}
+			if event == "boot" {
+				want = []string{"boot", "exit"}
+			}
+			if *launches != 0 || !reflect.DeepEqual(*events, want) {
+				t.Fatalf("withdrawn offer launched a runner: launches=%d events=%v", *launches, *events)
+			}
+		})
+	}
+}
+
+func TestIdleListenerRetiresOnlyOnMatchingGeneration(t *testing.T) {
+	s, events, _ := fakeSupervisor(t, http.StatusOK, contract.WorkerResponse{})
+	base := s.client.Transport
+	var heartbeatCount int
+	s.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		response, err := base.RoundTrip(r)
+		if err != nil || r.URL.Path != contract.WorkerPath {
+			return response, err
+		}
+		response.Body.Close()
+		heartbeatCount++
+		rec := httptest.NewRecorder()
+		// A stale-generation retirement or temporary transport failure
+		// must not stop the runner. The subsequent exact retirement must.
+		switch heartbeatCount {
+		case 1:
+			json.NewEncoder(rec).Encode(contract.WorkerResponse{Generation: 2, Action: "retire"})
+		case 2:
+			rec.WriteHeader(http.StatusBadGateway)
+		default:
+			json.NewEncoder(rec).Encode(contract.WorkerResponse{Generation: 1, Action: "retire"})
+		}
+		return rec.Result(), nil
+	})
+	stopped := make(chan struct{})
+	s.launch = func(ctx context.Context, _ string) error {
+		<-ctx.Done()
+		close(stopped)
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := s.execute(ctx, "jit-token", time.Millisecond); err == nil || err.Error() != "controller retired worker" {
+		t.Fatalf("idle runner did not retire: %v", err)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("retired runner still running")
+	}
+	if !reflect.DeepEqual(*events, []string{"heartbeat", "heartbeat", "heartbeat"}) {
+		t.Fatalf("retired by stale or failed heartbeat: %v", *events)
+	}
+}
+
+func TestMalformedBootCannotClaim(t *testing.T) {
+	s, events, launches := fakeSupervisor(t, http.StatusOK, contract.WorkerResponse{Generation: 1, Action: "run", JIT: "jit-token", RunnerName: "runner-1"})
+	base := s.client.Transport
+	s.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		response, err := base.RoundTrip(r)
+		if err == nil && r.URL.Path == contract.WorkerPath && reflect.DeepEqual(*events, []string{"boot"}) {
+			response.Body.Close()
+			rec := httptest.NewRecorder()
+			json.NewEncoder(rec).Encode(contract.WorkerResponse{Generation: 1, Action: "run"})
+			return rec.Result(), nil
+		}
+		return response, err
+	})
+	if err := s.run(context.Background()); err == nil {
+		t.Fatal("unexpected boot action admitted claim")
+	}
+	if *launches != 0 || !reflect.DeepEqual(*events, []string{"boot", "exit"}) {
+		t.Fatalf("malformed boot permitted execution: %d %v", *launches, *events)
 	}
 }
