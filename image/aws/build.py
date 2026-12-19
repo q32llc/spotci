@@ -109,28 +109,50 @@ def wait_until(description, timeout, check):
 
 def wait_for_builder(aws, instance, sha):
     marker = 'SPOTCI_IMAGE_BUILD_SUCCESS ' + sha
+    stopped_at = None
+    last_step = ''
+    transient_codes = ('InvalidInstanceID.NotFound', 'IncorrectInstanceState', 'RequestLimitExceeded',
+                       'Throttling', 'ServiceUnavailable', 'InternalError')
+
+    def transient(exc):
+        return any(absent(exc, code) for code in transient_codes)
 
     def check():
+        nonlocal stopped_at, last_step
         try:
             state = aws.call('ec2', 'describe-instances', '--instance-ids', instance,
                              '--query', 'Reservations[0].Instances[0].State.Name', output='text')
         except subprocess.CalledProcessError as exc:
-            if absent(exc, 'InvalidInstanceID.NotFound'):
+            if transient(exc):
                 return False
             raise
         if state in ('shutting-down', 'terminated'):
             raise RuntimeError('Builder terminated before image capture')
+        if state == 'stopped' and stopped_at is None:
+            stopped_at = time.monotonic()
         try:
             console = aws.call('ec2', 'get-console-output', '--latest', '--instance-id', instance,
                                '--query', 'Output', output='text')
         except subprocess.CalledProcessError as exc:
-            if any(absent(exc, code) for code in ('InvalidInstanceID.NotFound', 'IncorrectInstanceState')):
+            if transient(exc):
                 return False
             raise
-        if 'SPOTCI_IMAGE_BUILD_FAILED' in console:
-            raise RuntimeError('Worker provisioning failed')
+        steps = re.findall(r'SPOTCI_IMAGE_BUILD_STEP ([a-z_]+)', console)
+        if steps and steps[-1] != last_step:
+            last_step = steps[-1]
+            print('Worker image build: ' + last_step, file=sys.stderr, flush=True)
+        failure = re.search(r'SPOTCI_IMAGE_BUILD_FAILED(?: step=([a-z_]+) status=(\d+))?', console)
+        if failure:
+            diagnostics = re.findall(r'SPOTCI_IMAGE_BUILD_ERROR ([^\r\n]*)', console)
+            safe = [re.sub(r'https?://\S+', '<url>', line)[:200] for line in diagnostics[-12:]]
+            detail = f' in {failure[1]} (exit {failure[2]})' if failure[1] else ''
+            raise RuntimeError('Worker provisioning failed' + detail + ('\n' + '\n'.join(safe) if safe else ''))
         if state == 'stopped' and marker in console:
             return True
+        if re.search(r'Failed to run module scripts_user|Running module scripts_user .* failed', console):
+            raise RuntimeError('cloud-init user script failed' + (f' during {last_step}' if last_step else ''))
+        if stopped_at is not None and time.monotonic() - stopped_at >= 90:
+            raise RuntimeError('Builder stopped without a matching success marker')
         return False
 
     wait_until('Builder failed to stop with a matching successful build marker', 1200, check)

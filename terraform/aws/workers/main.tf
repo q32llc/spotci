@@ -88,6 +88,11 @@ resource "aws_autoscaling_group" "worker" {
   suspended_processes       = ["AZRebalance"]
   vpc_zone_identifier       = var.subnet_ids
   wait_for_capacity_timeout = "10m"
+  metrics_granularity       = "1Minute"
+  enabled_metrics = [
+    "GroupTotalInstances", "GroupInServiceInstances", "GroupPendingInstances",
+    "GroupTerminatingInstances", "GroupDesiredCapacity"
+  ]
 
   mixed_instances_policy {
     instances_distribution {

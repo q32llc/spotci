@@ -8,13 +8,29 @@ from unittest.mock import Mock
 import tarfile
 from argparse import Namespace
 
-from build import validate_base, cleanup_instance, cleanup_bundle, cleanup_build, released_bundle
+from build import validate_base, cleanup_instance, cleanup_bundle, cleanup_build, released_bundle, wait_for_builder
 from journal import Journal
 from resources import BuilderResources
 from verify import verify, validate_image
 
 
 class ImageTests(unittest.TestCase):
+    def test_terminal_builder_failure_and_redacted_step(self):
+        aws = Mock()
+        aws.call.side_effect = ['running', 'SPOTCI_IMAGE_BUILD_STEP apt_update\n'
+                                'SPOTCI_IMAGE_BUILD_FAILED step=apt_update status=100\n'
+                                'SPOTCI_IMAGE_BUILD_ERROR E: failed https://example.com/?signature=secret']
+        with self.assertRaises(RuntimeError) as caught:
+            wait_for_builder(aws, 'i-abc', 'abc')
+        self.assertIn('apt_update (exit 100)', str(caught.exception))
+        self.assertIn('<url>', str(caught.exception))
+        self.assertNotIn('signature=secret', str(caught.exception))
+        aws.call.side_effect = ['running', 'cloud-init: Failed to run module scripts_user']
+        with self.assertRaisesRegex(RuntimeError, 'cloud-init user script failed'):
+            wait_for_builder(aws, 'i-abc', 'abc')
+        aws.call.side_effect = ['stopped', 'SPOTCI_IMAGE_BUILD_SUCCESS abc']
+        wait_for_builder(aws, 'i-abc', 'abc')
+
     def test_resume_target_and_owned_cleanup(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
