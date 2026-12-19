@@ -4,12 +4,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+from contextlib import redirect_stderr
+import io
 import tarfile
 from argparse import Namespace
 from datetime import datetime, timezone
 
-from build import validate_base, cleanup_instance, cleanup_bundle, cleanup_build, released_bundle, wait_for_builder, make_userdata
+from build import validate_base, cleanup_instance, cleanup_bundle, cleanup_build, released_bundle, wait_for_builder, make_userdata, create_image, wait_for_image
 from journal import Journal
 from resources import BuilderResources
 from status import presign_put
@@ -17,6 +19,47 @@ from verify import verify, validate_image
 
 
 class ImageTests(unittest.TestCase):
+    def test_image_wait_survives_default_cli_timeout_and_transient_reads(self):
+        aws = Mock()
+        image = {'ImageId': 'ami-abc', 'State': 'pending',
+                 'Tags': [{'Key': 'spotci-build', 'Value': 'token'}, {'Key': 'spotci-revision', 'Value': 'revision'}]}
+        aws.call.side_effect = [{'ImageId': 'ami-abc'},
+                                subprocess.CalledProcessError(1, 'aws', stderr='InvalidAMIID.NotFound'),
+                                {'Images': []},
+                                subprocess.CalledProcessError(1, 'aws', stderr='RequestLimitExceeded'),
+                                *[{'Images': [image]} for _ in range(45)],
+                                {'Images': [dict(image, State='available')]}]
+        clock = [0]
+        with patch('build.time.monotonic', side_effect=lambda: clock[0]), patch('build.time.sleep', side_effect=lambda n: clock.__setitem__(0, clock[0]+n)):
+            self.assertEqual(create_image(aws, 'i-abc', 'token', 'revision'), 'ami-abc')
+        self.assertGreater(clock[0], 600)
+        self.assertEqual(sum(c.args[1] == 'create-image' for c in aws.call.call_args_list), 1)
+        self.assertTrue(all(c.args[1] == 'describe-images' for c in aws.call.call_args_list[1:]))
+
+    def test_image_wait_rejects_terminal_state_and_wrong_ownership(self):
+        aws = Mock()
+        image = {'ImageId': 'ami-abc', 'State': 'failed', 'StateReason': {'Code': 'SnapshotFailed'}}
+        aws.call.return_value = {'Images': [image]}
+        with self.assertRaisesRegex(RuntimeError, r'terminal state failed \(SnapshotFailed\)'):
+            wait_for_image(aws, 'ami-abc', 'token', 'revision')
+        image.update(State='available', Tags=[{'Key': 'spotci-build', 'Value': 'another-token'}])
+        with self.assertRaisesRegex(RuntimeError, 'ownership tags'):
+            wait_for_image(aws, 'ami-abc', 'token', 'revision')
+        aws.call.side_effect = subprocess.CalledProcessError(1, 'aws', stderr='UnauthorizedOperation')
+        with self.assertRaises(subprocess.CalledProcessError):
+            wait_for_image(aws, 'ami-abc', 'token', 'revision')
+
+    def test_durable_progress_wins_over_stale_console(self):
+        aws = Mock()
+        aws.call.side_effect = ['running', 'SPOTCI_IMAGE_BUILD_STEP apt_update', 'stopped']
+        observe = Mock(side_effect=[{'step': 'provision_runner', 'state': 'progress'},
+                                    {'step': 'synchronize', 'state': 'success'}])
+        output = io.StringIO()
+        with patch('build.time.sleep'), redirect_stderr(output):
+            wait_for_builder(aws, 'i-abc', 'sha', observe)
+        self.assertIn('provision_runner', output.getvalue())
+        self.assertNotIn('apt_update', output.getvalue())
+
     def test_put_presign_matches_aws_sdk(self):
         # Fixed fixture cross-checked with the AWS SDK v2 PresignHTTP signer.
         url = presign_put({'AccessKeyId': 'EXAMPLE', 'SecretAccessKey': 'fake-secret',

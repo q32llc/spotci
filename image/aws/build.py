@@ -97,7 +97,7 @@ def validate_base(aws, image_id):
     return image['RootDeviceName']
 
 
-def wait_until(description, timeout, check):
+def wait_until(description, timeout, check, interval=5):
     deadline = time.monotonic() + timeout
     while True:
         result = check()
@@ -105,13 +105,15 @@ def wait_until(description, timeout, check):
             return result
         if time.monotonic() >= deadline:
             raise TimeoutError(description)
-        time.sleep(5)
+        time.sleep(interval)
 
 
 def wait_for_builder(aws, instance, sha, observe_status=None):
     marker = 'SPOTCI_IMAGE_BUILD_SUCCESS ' + sha
     stopped_at = None
     last_step = ''
+    durable_seen = False
+    durable_success = False
     transient_codes = ('InvalidInstanceID.NotFound', 'IncorrectInstanceState', 'RequestLimitExceeded',
                        'Throttling', 'ServiceUnavailable', 'InternalError')
 
@@ -119,7 +121,7 @@ def wait_for_builder(aws, instance, sha, observe_status=None):
         return any(absent(exc, code) for code in transient_codes)
 
     def check():
-        nonlocal stopped_at, last_step
+        nonlocal stopped_at, last_step, durable_seen, durable_success
         try:
             state = aws.call('ec2', 'describe-instances', '--instance-ids', instance,
                              '--query', 'Reservations[0].Instances[0].State.Name', output='text')
@@ -134,6 +136,7 @@ def wait_for_builder(aws, instance, sha, observe_status=None):
         if observe_status is not None:
             observed = observe_status()
             if observed is not None:
+                durable_seen = True
                 if observed['step'] != last_step:
                     last_step = observed['step']
                     print('Worker image build: ' + last_step, file=sys.stderr, flush=True)
@@ -142,8 +145,11 @@ def wait_for_builder(aws, instance, sha, observe_status=None):
                     raise RuntimeError('Worker provisioning failed in ' + observed['step'] +
                                        f" (exit {observed.get('exit_code')})" +
                                        ('\n' + '\n'.join(diagnostics) if diagnostics else ''))
-                if observed['state'] == 'success' and state == 'stopped':
-                    return True
+                durable_success = observed['state'] == 'success'
+        if durable_success:
+            # The matching durable completion marker takes precedence over
+            # stale serial output. EC2 must still report the builder stopped.
+            return state == 'stopped'
         try:
             console = aws.call('ec2', 'get-console-output', '--latest', '--instance-id', instance,
                                '--query', 'Output', output='text')
@@ -152,18 +158,18 @@ def wait_for_builder(aws, instance, sha, observe_status=None):
                 return False
             raise
         steps = re.findall(r'SPOTCI_IMAGE_BUILD_STEP ([a-z_]+)', console)
-        if steps and steps[-1] != last_step:
+        if not durable_seen and steps and steps[-1] != last_step:
             last_step = steps[-1]
             print('Worker image build: ' + last_step, file=sys.stderr, flush=True)
         failure = re.search(r'SPOTCI_IMAGE_BUILD_FAILED(?: step=([a-z_]+) status=(\d+))?', console)
-        if failure:
+        if failure and (not durable_seen or not failure[1] or failure[1] == last_step):
             diagnostics = re.findall(r'SPOTCI_IMAGE_BUILD_ERROR ([^\r\n]*)', console)
             safe = [re.sub(r'https?://\S+', '<url>', line)[:200] for line in diagnostics[-12:]]
             detail = f' in {failure[1]} (exit {failure[2]})' if failure[1] else ''
             raise RuntimeError('Worker provisioning failed' + detail + ('\n' + '\n'.join(safe) if safe else ''))
-        if state == 'stopped' and marker in console:
+        if not durable_seen and state == 'stopped' and marker in console:
             return True
-        if re.search(r'Failed to run module scripts_user|Running module scripts_user .* failed', console):
+        if not durable_seen and re.search(r'Failed to run module scripts_user|Running module scripts_user .* failed', console):
             raise RuntimeError('cloud-init user script failed' + (f' during {last_step}' if last_step else ''))
         if re.search(r'spotci-image-builder\.service: Failed with result|Failed to start .*spotci-image-builder', console):
             raise RuntimeError('Detached image builder service failed' + (f' during {last_step}' if last_step else ''))
@@ -225,8 +231,48 @@ def create_image(aws, instance, token, revision):
                     f'ResourceType=image,Tags=[{{Key=spotci-build,Value={token}}},{{Key=spotci-revision,Value={revision}}}]',
                     f'ResourceType=snapshot,Tags=[{{Key=spotci-build,Value={token}}}]')
     image_id = data['ImageId']
-    aws.call('ec2', 'wait', 'image-available', '--image-ids', image_id)
+    wait_for_image(aws, image_id, token, revision)
     return image_id
+
+
+def wait_for_image(aws, image_id, token, revision):
+    """Wait for snapshot completion under an explicit, longer deadline."""
+    last_state = ''
+    transient_codes = ('InvalidAMIID.NotFound', 'RequestLimitExceeded', 'Throttling',
+                       'ServiceUnavailable', 'InternalError', 'RequestTimeout')
+
+    def check():
+        nonlocal last_state
+        try:
+            images = aws.call('ec2', 'describe-images', '--owners', 'self',
+                              '--image-ids', image_id)['Images']
+        except subprocess.CalledProcessError as exc:
+            if any(absent(exc, code) for code in transient_codes):
+                return False
+            raise
+        if not images:
+            return False
+        if len(images) != 1 or images[0]['ImageId'] != image_id:
+            raise RuntimeError('EC2 returned an unexpected image identity')
+        image = images[0]
+        state = image['State']
+        tags = {tag['Key']: tag['Value'] for tag in image.get('Tags', [])}
+        expected = {'spotci-build': token, 'spotci-revision': revision}
+        if any(key in tags and tags[key] != value for key, value in expected.items()):
+            raise RuntimeError('EC2 image ownership tags do not match the current build')
+        if state != last_state:
+            last_state = state
+            print(f'Worker AMI {image_id}: {state}', file=sys.stderr, flush=True)
+        if state == 'available':
+            return all(tags.get(key) == value for key, value in expected.items())
+        if state in ('pending', 'transient'):
+            return False
+        reason = image.get('StateReason', {}).get('Code', '')
+        raise RuntimeError(f'EC2 image {image_id} entered terminal state {state}' +
+                           (f' ({reason})' if reason else ''))
+
+    wait_until(f'EC2 image {image_id} did not become available within 60 minutes',
+               3600, check, interval=15)
 
 
 def cleanup_build(aws, args, journal):
