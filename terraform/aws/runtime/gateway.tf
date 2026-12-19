@@ -64,7 +64,7 @@ resource "aws_cognito_user_pool" "operator" {
 }
 
 resource "aws_cognito_user_pool_domain" "operator" {
-  domain       = "${var.pool}-${var.account_id}"
+  domain       = "spotci-${substr(sha256("${var.account_id}:${var.region}:${var.pool}"), 0, 24)}"
   user_pool_id = aws_cognito_user_pool.operator.id
 }
 

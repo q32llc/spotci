@@ -21,7 +21,7 @@ run "clean_install" {
   variables {
     account_id                     = "123456789012"
     region                         = "us-east-1"
-    pool                           = "spotci-verification"
+    pool                           = "spotci-aws-verification"
     github_org                     = "example"
     github_repository              = "example/private-ci"
     github_app_id                  = "100"
@@ -36,8 +36,12 @@ run "clean_install" {
     budget_email                   = "operator@example.com"
   }
   assert {
-    condition     = output.pool_name == "spotci-verification"
+    condition     = output.pool_name == "spotci-aws-verification"
     error_message = "The installed worker pool must have the expected identity."
+  }
+  assert {
+    condition     = can(regex("^https://spotci-[0-9a-f]{24}\\.auth\\.us-east-1\\.amazoncognito\\.com$", output.cognito_domain))
+    error_message = "The managed login prefix must exclude reserved Cognito words and identify the installation."
   }
 }
 
