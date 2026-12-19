@@ -65,9 +65,12 @@ def read_status(aws, account, bucket, key, path: Path, sha):
         raise RuntimeError('Image build status does not match the current bundle')
     if not re.fullmatch(r'[a-z_]+', data.get('step', '')):
         raise RuntimeError('Image build status has an invalid step')
+    if type(data.get('exit_code')) is not int or not 0 <= data['exit_code'] <= 255:
+        raise RuntimeError('Image build status has an invalid exit code')
     diagnostics = data.get('diagnostics', [])
     if not isinstance(diagnostics, list) or any(not isinstance(line, str) for line in diagnostics):
         raise RuntimeError('Image build status diagnostics are invalid')
-    data['diagnostics'] = [re.sub(r'https?://\S+', '<url>', line)[:200] for line in diagnostics[-12:]]
+    data['diagnostics'] = [''.join(c for c in re.sub(r'https?://\S+', '<url>', line) if c.isprintable())[:200]
+                           for line in diagnostics[-12:]]
     data = {key: data[key] for key in ('sha', 'step', 'state', 'exit_code', 'diagnostics') if key in data}
     return data

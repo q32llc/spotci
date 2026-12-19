@@ -18,9 +18,11 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 executor=${IMAGE_EXECUTOR:-vm}
 [[ "$executor" == vm || "$executor" == container ]] || { echo 'Unknown image executor' >&2; exit 2; }
 name="spotci-worker-$build_id"
+disk_size=20GB
 if [[ "$executor" == container ]]; then
     : "${CONTAINER_RUNNER_IMAGES:?newline-delimited public digest-pinned container runner images required}"
     name="spotci-container-host-$build_id"
+    disk_size=40GB
 fi
 # An existing, immutable image with the selected build ID is safe to reuse.
 if image=$("$gcloud" compute images describe "$name" --project "$project" --format=value\(selfLink\) 2>/dev/null); then
@@ -33,6 +35,8 @@ object="spotci-build/$instance/bundle.tar.gz"
 uri="gs://$IMAGE_BUCKET/$object"
 marker="gs://$IMAGE_BUCKET/spotci-build/$instance/success"
 marker_upload="https://storage.googleapis.com/upload/storage/v1/b/$IMAGE_BUCKET/o?uploadType=media&name=spotci-build%2F$instance%2Fsuccess&ifGenerationMatch=0"
+failure="gs://$IMAGE_BUCKET/spotci-build/$instance/failure"
+failure_upload="https://storage.googleapis.com/upload/storage/v1/b/$IMAGE_BUCKET/o?uploadType=media&name=spotci-build%2F$instance%2Ffailure&ifGenerationMatch=0"
 instance_created=0
 bundle_uploaded=0
 cleanup() {
@@ -42,12 +46,15 @@ cleanup() {
     if [[ "$instance_created" == 1 ]]; then
         "$gcloud" compute instances delete "$instance" --project "$project" --zone "$zone" --quiet >&2 || result=1
         # A failed installation may never publish its completion marker.
-        if ! removal=$("$gcloud" storage rm "$marker" --project "$project" --quiet 2>&1); then
-            if ! grep -Eiq 'not found|matched no objects|no URLs matched|404|no such object' <<< "$removal"; then
-                printf '%s\n' "$removal" >&2
-                result=1
+        local status_object
+        for status_object in "$marker" "$failure"; do
+            if ! removal=$("$gcloud" storage rm "$status_object" --project "$project" --quiet 2>&1); then
+                if ! grep -Eiq 'not found|matched no objects|no URLs matched|404|no such object' <<< "$removal"; then
+                    printf '%s\n' "$removal" >&2
+                    result=1
+                fi
             fi
-        fi
+        done
     fi
     if [[ "$bundle_uploaded" == 1 ]]; then
         "$gcloud" storage rm "$uri" --project "$project" --quiet >&2 || result=1
@@ -81,21 +88,50 @@ if [[ -z "$base" ]]; then
     base=$("$gcloud" compute images describe-from-family ubuntu-2404-lts-amd64 --project ubuntu-os-cloud --format=value\(selfLink\))
 fi
 instance_created=1
+{
+    cat <<'STARTUP'
+#!/bin/bash
+set -euo pipefail
+umask 077
+cat >/run/spotci-image-builder.sh <<'SPOTCI_BUILD_EOF'
+STARTUP
+    cat image/builder-startup.sh
+    cat <<'STARTUP'
+SPOTCI_BUILD_EOF
+chmod 0700 /run/spotci-image-builder.sh
+cat >/run/systemd/system/spotci-image-builder-failure.service <<'UNIT'
+[Unit]
+Description=Report failed SpotCI image build
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /run/spotci-image-builder.sh --failure-only
+StandardOutput=journal+console
+StandardError=journal+console
+UNIT
+systemctl daemon-reload
+systemd-run --unit=spotci-image-builder --property=Type=oneshot \
+    --property=TimeoutStartSec=1800 --property=OnFailure=spotci-image-builder-failure.service \
+    --property=StandardOutput=journal+console --property=StandardError=journal+console \
+    --no-block /bin/bash /run/spotci-image-builder.sh
+STARTUP
+} >"$directory/startup.sh"
 "$gcloud" compute instances create "$instance" --project "$project" --zone "$zone" \
-    --machine-type e2-standard-2 --image "$base" --subnet "$subnet" --boot-disk-size 20GB \
+    --machine-type e2-standard-2 --image "$base" --subnet "$subnet" --boot-disk-size "$disk_size" \
     --service-account "$IMAGE_BUILDER_SERVICE_ACCOUNT" --scopes cloud-platform \
     --shielded-secure-boot --shielded-vtpm --shielded-integrity-monitoring \
-    --metadata "spotci-build-url=https://storage.googleapis.com/$IMAGE_BUCKET/$object,spotci-build-sha=$sha,spotci-build-marker-url=$marker_upload,block-project-ssh-keys=true,enable-oslogin=TRUE" \
-    --metadata-from-file "startup-script=image/builder-startup.sh" >&2
+    --metadata "spotci-build-url=https://storage.googleapis.com/$IMAGE_BUCKET/$object,spotci-build-sha=$sha,spotci-build-marker-url=$marker_upload,spotci-build-failure-url=$failure_upload,block-project-ssh-keys=true,enable-oslogin=TRUE" \
+    --metadata-from-file "startup-script=$directory/startup.sh" >&2
 # Provisioning publishes its marker after synchronizing the disk. Guest
 # poweroff is advisory, since the instance can remain RUNNING after it returns.
 deadline=$((SECONDS + 1200))
 completion=""
+failed=""
 status=""
 while :; do
     status=$("$gcloud" compute instances describe "$instance" --project "$project" --zone "$zone" --format=value\(status\)) || status=""
     completion=$("$gcloud" storage cat "$marker" --project "$project" 2>/dev/null) || completion=""
-    if [[ "$completion" == "$sha" || "$status" == TERMINATED ]]; then break; fi
+    failed=$("$gcloud" storage cat "$failure" --project "$project" 2>/dev/null) || failed=""
+    if [[ "$completion" == "$sha" || "${failed%%$'\n'*}" == "$sha" || "$status" == TERMINATED ]]; then break; fi
     if (( SECONDS >= deadline )); then
         break
     fi
@@ -104,16 +140,21 @@ done
 if [[ "$completion" != "$sha" && "$status" == TERMINATED ]]; then
     for attempt in 1 2 3; do
         completion=$("$gcloud" storage cat "$marker" --project "$project" 2>/dev/null) || completion=""
-        [[ "$completion" == "$sha" ]] && break
+        failed=$("$gcloud" storage cat "$failure" --project "$project" 2>/dev/null) || failed=""
+        [[ "$completion" == "$sha" || "${failed%%$'\n'*}" == "$sha" ]] && break
         [[ "$attempt" == 3 ]] || sleep 2
     done
 fi
 if [[ "$completion" != "$sha" ]]; then
     echo 'Image build failed: matching completion marker was not published before shutdown or timeout.' >&2
+    if [[ "${failed%%$'\n'*}" == "$sha" ]]; then
+        printf '%s\n' "${failed#*$'\n'}" | sed -E 's#https?://[^[:space:]]+#<url>#g; s#Bearer [^[:space:]]+#Bearer <redacted>#g' | tail -13 >&2
+        exit 1
+    fi
     # Serial data can be unavailable after a VM has stopped. It is diagnostic
     # only; the completion marker establishes that installation succeeded.
     serial=$("$gcloud" compute instances get-serial-port-output "$instance" --project "$project" --zone "$zone" --port 1 2>&1) || true
-    printf '%s\n' "$serial" | tail -40 >&2
+    printf '%s\n' "$serial" | sed -E 's#https?://[^[:space:]]+#<url>#g; s#Bearer [^[:space:]]+#Bearer <redacted>#g' | tail -40 >&2
     exit 1
 fi
 if [[ "$status" != TERMINATED && "$status" != STOPPING ]]; then

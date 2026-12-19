@@ -3,8 +3,16 @@
 set -Eeuo pipefail
 cd "$(dirname "$0")"
 export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y ca-certificates curl iptables jq
+retry() {
+    local attempt code
+    for attempt in 1 2 3; do
+        if "$@"; then return 0; else code=$?; fi
+        if (( attempt < 3 )); then sleep "$((attempt * 5))"; fi
+    done
+    return "$code"
+}
+retry apt-get -q -o APT::Update::Error-Mode=any update
+retry apt-get -q install -y ca-certificates curl iptables jq
 install -m 0755 -d /etc/apt/keyrings
 curl --fail --silent --show-error --location --retry 3 https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/spotci-docker.asc
 chmod 0644 /etc/apt/keyrings/spotci-docker.asc
@@ -18,8 +26,8 @@ Components: stable
 Architectures: $(dpkg --print-architecture)
 Signed-By: /etc/apt/keyrings/spotci-docker.asc
 EOF
-apt-get update
-apt-get install -y docker-ce docker-ce-cli containerd.io
+retry apt-get -q -o APT::Update::Error-Mode=any update
+retry apt-get -q install -y docker-ce docker-ce-cli containerd.io
 systemctl enable --now docker.service
 # Pull only explicitly approved public immutable runner images. The image
 # builder uses anonymous pulls by default; a specifically authorized private
@@ -38,7 +46,11 @@ if [[ -n "$registry_host" ]]; then
 fi
 while IFS= read -r image; do
   [[ "$image" =~ ^[a-zA-Z0-9][a-zA-Z0-9._:/-]+@sha256:[a-f0-9]{64}$ ]] || { echo 'Container runner image must be pinned' >&2; exit 1; }
-  docker --config "$config_dir" pull "$image"
+  if [[ -n "$registry_host" && "$image" != "$registry_host/"* ]]; then
+      echo 'Using anonymous access for image outside the authorized registry hostname'
+  fi
+  printf 'Pulling approved runner image from registry: %s\n' "${image%%/*}"
+  retry docker --config "$config_dir" pull "$image"
 done < container-images.txt
 if [[ -n "$registry_host" ]]; then docker --config "$config_dir" logout "$registry_host" >/dev/null; fi
 rm -rf "$config_dir"
