@@ -143,6 +143,11 @@ func TestContainerControllerManagedLifecycleAndIsolation(t *testing.T) {
 	if len(github.containerNames) != 2 || len(github.removed) != 2 {
 		t.Fatal("runner registration leaked")
 	}
+	for i, got := range github.removedReferences {
+		if got.ID != int64(i+101) || got.GroupID != 8 {
+			t.Fatalf("container cleanup lost its immutable GitHub runner identity: %+v", got)
+		}
+	}
 	view, _ := s.snapshot(ctx)
 	if view.queued() != 0 {
 		t.Fatal("completed container workload requeued")

@@ -29,9 +29,18 @@ type Registration struct {
 	Name string
 	JIT  string
 }
+
+// RunnerReference is the durable registration identity. GroupID scopes the
+// name lookup only when GitHub's registration response did not yield an ID.
+type RunnerReference struct {
+	ID      int64
+	Name    string
+	GroupID int64
+}
 type GitHub interface {
 	Register(context.Context, string) (Registration, error)
-	Remove(context.Context, string) error
+	FindRunner(context.Context, RunnerReference) (int64, error)
+	Remove(context.Context, RunnerReference) error
 	Job(context.Context, int64) (contract.Job, error)
 }
 type GitHubApp struct {
@@ -146,41 +155,72 @@ func (a *GitHubApp) registerLabels(ctx context.Context, name string, groupID int
 	if err != nil {
 		return Registration{}, err
 	}
-	if out.Runner.ID == 0 || out.Runner.Name != name || out.JIT == "" {
+	if out.Runner.ID <= 0 || out.Runner.Name != name || out.JIT == "" {
 		return Registration{}, errors.New("invalid JIT registration response")
 	}
 	return Registration{ID: out.Runner.ID, Name: name, JIT: out.JIT}, nil
 }
-func (a *GitHubApp) Remove(ctx context.Context, name string) error {
-	if name == "" {
+func (a *GitHubApp) Remove(ctx context.Context, runner RunnerReference) error {
+	if runner.ID < 0 {
+		return errors.New("invalid GitHub runner ID")
+	}
+	if runner.ID == 0 && runner.Name == "" {
 		return nil
 	}
 	token, err := a.access(ctx)
 	if err != nil {
 		return err
 	}
-	var out struct {
-		Runners []struct {
-			ID   int64  `json:"id"`
-			Name string `json:"name"`
-		} `json:"runners"`
-	}
-	err = request(ctx, a.http, http.MethodGet, a.runners()+"?name="+url.QueryEscape(name), token, nil, &out)
-	if err != nil {
-		return err
-	}
-	for _, runner := range out.Runners {
-		if runner.Name != name {
-			continue
-		}
-		err = request(ctx, a.http, http.MethodDelete, a.runners()+"/"+strconv.FormatInt(runner.ID, 10), token, nil, nil)
-		var remote *httpError
-		if err != nil && !(errors.As(err, &remote) && remote.Status == 404) {
+	id := runner.ID
+	if id == 0 {
+		id, err = a.findAmbiguousRunner(ctx, token, runner)
+		if err != nil || id == 0 {
 			return err
 		}
 	}
-	return nil
+	err = request(ctx, a.http, http.MethodDelete, a.runners()+"/"+strconv.FormatInt(id, 10), token, nil, nil)
+	var remote *httpError
+	if errors.As(err, &remote) && remote.Status == http.StatusNotFound {
+		return nil
+	}
+	return err
 }
+
+func (a *GitHubApp) FindRunner(ctx context.Context, runner RunnerReference) (int64, error) {
+	if runner.ID < 0 {
+		return 0, errors.New("invalid GitHub runner ID")
+	}
+	if runner.ID != 0 || runner.Name == "" {
+		return runner.ID, nil
+	}
+	token, err := a.access(ctx)
+	if err != nil {
+		return 0, err
+	}
+	return a.findAmbiguousRunner(ctx, token, runner)
+}
+
+// An uncertain POST has only a pre-journaled deterministic name. Read the
+// entire intended runner group and require a unique exact match before
+// deleting anything. An incomplete or changing listing cannot prove absence
+// or uniqueness.
+func (a *GitHubApp) findAmbiguousRunner(ctx context.Context, token string, runner RunnerReference) (int64, error) {
+	runners, err := a.runnerGroupRunners(ctx, token, runner.GroupID, 0)
+	if err != nil {
+		return 0, err
+	}
+	match := int64(0)
+	for _, item := range runners {
+		if item.Name == runner.Name {
+			if match != 0 {
+				return 0, errors.New("multiple exact runner names in intended group; cleanup requires investigation")
+			}
+			match = item.ID
+		}
+	}
+	return match, nil
+}
+
 func (a *GitHubApp) Job(ctx context.Context, id int64) (contract.Job, error) {
 	token, err := a.access(ctx)
 	if err != nil {

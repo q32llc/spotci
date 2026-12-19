@@ -335,7 +335,7 @@ func (s *Server) reconcileSizedCapacity(ctx context.Context, v poolView, ob Obse
 			continue
 		}
 		size := s.placementGroup(m.MachineType, m.PoolName)
-		if (targets[size] > plan[size] || expired[size]) && settled(m) && (!s.cfg.regionalEnabled() || m.ID != "") {
+		if m.ID != "" && (targets[size] > plan[size] || expired[size]) && settled(m) {
 			if err := s.provider.Delete(ctx, m); err != nil {
 				return err
 			}

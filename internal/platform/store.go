@@ -20,31 +20,41 @@ var ErrNotFound = errors.New("job not found")
 var errBusy = errors.New("pool operation in progress")
 
 type worker struct {
-	InstanceID          string
-	Name                string
-	Generation          int64
-	RunnerName          string
-	RunnerID            int64
-	Candidate           int64
-	Assigned            int64
-	Phase               string
-	DrainOperation      string
-	AbsentAt            time.Time
-	AbsentWhileRunning  bool
-	Seen                time.Time
-	Events              []contract.Event
-	Size                string
-	PoolName            string
-	Location            string
-	PlacementGeneration uint64
-	RequestedAt         time.Time
-	CompletedSeen       time.Time
-	RetiredAt           time.Time
-	Metrics             *contract.WorkerMetrics
-	ExitSeen            bool
-	WarmReservation     string
-	WarmWorkloadKey     string
-	WarmExpiresAt       time.Time
+	InstanceID            string
+	Name                  string
+	Generation            int64
+	RunnerName            string
+	RunnerID              int64
+	RunnerGroupID         int64
+	Candidate             int64
+	Assigned              int64
+	Phase                 string
+	DrainOperation        string
+	AbsentAt              time.Time
+	AbsentWhileRunning    bool
+	AbsentIdentityPending bool
+	Seen                  time.Time
+	Events                []contract.Event
+	Size                  string
+	PoolName              string
+	Location              string
+	PlacementGeneration   uint64
+	RequestedAt           time.Time
+	CompletedSeen         time.Time
+	RetiredAt             time.Time
+	Metrics               *contract.WorkerMetrics
+	ExitSeen              bool
+	WarmReservation       string
+	WarmWorkloadKey       string
+	WarmExpiresAt         time.Time
+}
+
+func (w *worker) runnerReference(defaultGroup int64) RunnerReference {
+	group := w.RunnerGroupID
+	if group == 0 {
+		group = defaultGroup
+	}
+	return RunnerReference{ID: w.RunnerID, Name: w.RunnerName, GroupID: group}
 }
 
 type poolPolicy struct {
@@ -58,6 +68,9 @@ type poolPolicy struct {
 type recoveryCandidate struct {
 	Project      string
 	WorkerID     string
+	RunnerID     int64
+	RunnerName   string
+	Generation   int64
 	JobID        int64
 	RunID        int64
 	Attempt      int
@@ -69,6 +82,9 @@ type recoveryCandidate struct {
 }
 
 type state struct {
+	RunnerParity            contract.RunnerParity
+	GitHubReads             githubReadProgress
+	Discovery               demandDiscovery
 	DispatchRevision        uint64
 	DispatchedRevision      uint64
 	ContainerAbsentAssigned map[string]bool

@@ -42,10 +42,13 @@ func (p *fakeProvider) Delete(_ context.Context, _ Instance) error {
 }
 
 type fakeGitHub struct {
-	jobs             map[int64]contract.Job
-	registered       []string
-	removed          []string
-	failRegistration bool
+	jobs              map[int64]contract.Job
+	registered        []string
+	removed           []string
+	removedReferences []RunnerReference
+	foundReferences   []RunnerReference
+	removeErr         error
+	failRegistration  bool
 }
 
 func (g *fakeGitHub) Register(_ context.Context, name string) (Registration, error) {
@@ -55,9 +58,19 @@ func (g *fakeGitHub) Register(_ context.Context, name string) (Registration, err
 	}
 	return Registration{ID: 7, Name: name, JIT: "private-jit-config"}, nil
 }
-func (g *fakeGitHub) Remove(_ context.Context, name string) error {
-	g.removed = append(g.removed, name)
-	return nil
+func (g *fakeGitHub) Remove(_ context.Context, runner RunnerReference) error {
+	g.removed = append(g.removed, runner.Name)
+	g.removedReferences = append(g.removedReferences, runner)
+	return g.removeErr
+}
+func (g *fakeGitHub) FindRunner(_ context.Context, runner RunnerReference) (int64, error) {
+	g.foundReferences = append(g.foundReferences, runner)
+	for _, name := range g.registered {
+		if name == runner.Name {
+			return 7, nil
+		}
+	}
+	return 0, nil
 }
 func (g *fakeGitHub) Job(_ context.Context, id int64) (contract.Job, error) {
 	job, ok := g.jobs[id]
@@ -78,7 +91,7 @@ func fixture() (*Server, *fakeProvider, *fakeGitHub, *fakeDispatcher) {
 	g := &fakeGitHub{jobs: map[int64]contract.Job{}}
 	d := &fakeDispatcher{}
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
-	cfg := Config{Mode: "webhook", Project: "project", Org: "team", Repository: "team/private", InstallationID: 123, ControllerURL: "https://controller.example", TaskSA: "tasks@example", WorkerSA: "worker@example", APISA: "api@example"}
+	cfg := Config{Mode: "webhook", Project: "project", Org: "team", Repository: "team/private", InstallationID: 123, RunnerGroupID: 42, ControllerURL: "https://controller.example", TaskSA: "tasks@example", WorkerSA: "worker@example", APISA: "api@example"}
 	s := &Server{cfg: cfg, store: NewMemoryStore(), provider: p, github: g, dispatcher: d, webhookSecret: []byte("test-secret"), now: func() time.Time { now = now.Add(time.Second); return now }, verify: func(r *http.Request, _ string) (identity.Claims, error) {
 		return identity.Claims{Principal: r.Header.Get("X-SpotCI-Identity"), Account: "project", InstanceID: "11", InstanceName: "vm-11"}, nil
 	}}
@@ -175,6 +188,9 @@ func TestDisposableLifecycleAndLostDispatch(t *testing.T) {
 	if p.obs.Target != 0 || len(p.obs.Instances) != 0 || p.deletes != 1 || len(g.removed) != 1 || len(g.registered) != 1 {
 		t.Fatalf("unexpected final capacity/registrations: %+v %+v", p, g)
 	}
+	if got := g.removedReferences[0]; got.ID != 7 || got.GroupID != 42 {
+		t.Fatalf("worker cleanup lost its immutable GitHub runner identity: %+v", got)
+	}
 	job, err := s.store.GetJob(ctx, 101)
 	if err != nil {
 		t.Fatal(err)
@@ -263,6 +279,80 @@ func TestAmbiguousClaimCannotRegisterTwice(t *testing.T) {
 	}
 	if len(g.removed) != 1 || g.removed[0] != g.registered[0] {
 		t.Fatal("ambiguous registration not cleaned up")
+	}
+	if got := g.removedReferences[0]; got.ID != 7 || got.GroupID != 42 ||
+		len(g.foundReferences) != 1 || g.foundReferences[0].ID != 0 || g.foundReferences[0].GroupID != 42 {
+		t.Fatalf("ambiguous cleanup did not preserve its intended runner group: %+v", got)
+	}
+}
+
+func TestBusyRunnerCleanupPreservesExactRegistrationUntilRetry(t *testing.T) {
+	ctx := context.Background()
+	s, _, g, _ := fixture()
+	// A worker persisted by an older release has no runner-group field.
+	if err := s.store.Update(ctx, func(st *state, _ jobs) error {
+		st.Workers["11"] = &worker{InstanceID: "11", Name: "vm-11", Generation: 1,
+			RunnerName: "spotci-11-1", RunnerID: 77, Phase: "retire", Seen: s.now()}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g.removeErr = &httpError{Status: http.StatusUnprocessableEntity}
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.snapshot(ctx)
+	if err != nil || view.Workers["11"] == nil || len(g.removedReferences) != 1 {
+		t.Fatal("busy runner cleanup lost its durable retry identity")
+	}
+	want := RunnerReference{ID: 77, Name: "spotci-11-1", GroupID: s.cfg.RunnerGroupID}
+	if g.removedReferences[0] != want {
+		t.Fatalf("legacy cleanup ref changed: %+v", g.removedReferences[0])
+	}
+	g.removeErr = nil
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view, err = s.snapshot(ctx)
+	if err != nil || view.Workers["11"] != nil || len(g.removedReferences) != 2 || g.removedReferences[1] != want {
+		t.Fatal("retry failed to clean the same recorded runner")
+	}
+}
+
+func TestAmbiguousRunnerCleanupPersistsResolvedIDBeforeBusyDelete(t *testing.T) {
+	ctx := context.Background()
+	s, _, g, _ := fixture()
+	w := &worker{InstanceID: "11", Name: "vm-11", Generation: 1, RunnerName: "spotci-11-1",
+		RunnerGroupID: 99, Phase: "retire", Seen: s.now()}
+	if err := s.store.Update(ctx, func(st *state, _ jobs) error {
+		st.Workers[w.InstanceID] = w
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	g.registered = []string{w.RunnerName}
+	g.removeErr = &httpError{Status: http.StatusUnprocessableEntity}
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.snapshot(ctx)
+	if err != nil || view.Workers["11"] == nil || view.Workers["11"].RunnerID != 7 {
+		t.Fatal("resolved runner ID was not durably recorded before failed DELETE")
+	}
+	if len(g.foundReferences) != 1 || g.foundReferences[0].GroupID != 99 || g.foundReferences[0].ID != 0 {
+		t.Fatalf("ambiguous cleanup used current group instead of registration group: %+v", g.foundReferences)
+	}
+	g.removeErr = nil
+	// The old name is no longer present in listing. The immutable ID remains
+	// the cleanup target; retry should not ask FindRunner again.
+	g.registered = nil
+	if err := s.Reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	view, err = s.snapshot(ctx)
+	if err != nil || view.Workers["11"] != nil || len(g.foundReferences) != 1 || len(g.removedReferences) != 2 ||
+		g.removedReferences[0].ID != 7 || g.removedReferences[1] != g.removedReferences[0] {
+		t.Fatalf("ambiguous cleanup did not retry the persisted ID: %+v", g.removedReferences)
 	}
 }
 

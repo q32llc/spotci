@@ -59,6 +59,9 @@ func regionalFixture(t *testing.T) (*Server, *fakeProvider, *fakeProvider, *regi
 func observeRegional(t *testing.T, s *Server, g *regionalGitHub, id int64, status, runner string, restricted bool) {
 	t.Helper()
 	job := contract.Job{ID: id, RunID: id, Attempt: 1, InstallationID: s.cfg.InstallationID, Repository: s.cfg.Repository, Name: "build", WorkflowID: 1, SHA: "revision", Status: status, RunnerName: runner}
+	if runner != "" {
+		job.RunnerID = 7
+	}
 	if status == "completed" {
 		job.Conclusion = "success"
 		job.Events = []contract.Event{{Kind: "finished", At: s.now()}}

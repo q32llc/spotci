@@ -66,6 +66,9 @@ func (f sizingFixture) observe(t *testing.T, job contract.Job, status, runner, c
 	t.Helper()
 	job.Status = status
 	job.RunnerName = runner
+	if runner != "" {
+		job.RunnerID = 7
+	}
 	job.Conclusion = conclusion
 	kind := map[string]string{"queued": "queued", "in_progress": "running", "completed": "finished"}[status]
 	job.Events = []contract.Event{{Kind: kind, At: *f.now}}

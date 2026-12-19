@@ -13,6 +13,7 @@ import (
 )
 
 type poolView struct {
+	RunnerParity       contract.RunnerParity
 	DispatchRevision   uint64
 	DispatchedRevision uint64
 	ContainerSlots     int
@@ -32,7 +33,7 @@ type poolView struct {
 
 func viewState(st state) poolView {
 	st.normalize()
-	return poolView{DispatchRevision: st.DispatchRevision, DispatchedRevision: st.DispatchedRevision, ContainerSlots: len(st.ContainerRegistrations), Workers: st.Workers, Requests: st.Requests, RequestSizes: st.RequestSizes, RequestPools: st.RequestPools, RegionHealth: st.RegionHealth, WarmPending: st.WarmPending, WarmReservedMicros: st.WarmBudget.ReservedMicros, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
+	return poolView{RunnerParity: st.RunnerParity, DispatchRevision: st.DispatchRevision, DispatchedRevision: st.DispatchedRevision, ContainerSlots: len(st.ContainerRegistrations), Workers: st.Workers, Requests: st.Requests, RequestSizes: st.RequestSizes, RequestPools: st.RequestPools, RegionHealth: st.RegionHealth, WarmPending: st.WarmPending, WarmReservedMicros: st.WarmBudget.ReservedMicros, Policy: st.Policy, PendingOperations: st.PendingOperations, Recoveries: st.Recoveries, ObservedAt: st.ObservedAt}
 }
 func (s *Server) snapshot(ctx context.Context) (poolView, error) {
 	v, err := s.store.ReadPool(ctx)
@@ -144,6 +145,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 		return err
 	}
 	ob, err := s.provider.Observe(ctx)
+	s.observeRunnerParity(ctx, v, ob, err)
 	if err != nil {
 		return err
 	}
@@ -161,6 +163,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 					if w != nil {
 						w.AbsentAt = time.Time{}
 						w.AbsentWhileRunning = false
+						w.AbsentIdentityPending = false
 					}
 					return nil
 				}); err != nil {
@@ -179,7 +182,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 		if !confirmed {
 			continue
 		}
-		if err := s.github.Remove(ctx, wr.RunnerName); err != nil {
+		if err := s.removeWorkerRegistration(ctx, wr); err != nil {
 			slog.Warn("Absent worker registration cleanup pending", "error", err)
 			continue
 		}
@@ -195,17 +198,11 @@ func (s *Server) reconcile(ctx context.Context) error {
 	if err := s.enrichWorkloadIdentities(ctx, v); err != nil {
 		return err
 	}
-	for _, known := range v.Active {
-		job, err := s.github.Job(ctx, known.ID)
-		if err != nil {
-			slog.Warn("GitHub job observation unavailable", "job", known.ID, "error", err)
-			continue
-		}
-		if job.ID == known.ID && rank(job.Status) > 0 {
-			if err := s.observeJob(ctx, job, s.now(), "github API"); err != nil {
-				return err
-			}
-		}
+	if err := s.refreshKnownJobs(ctx, v); err != nil {
+		return err
+	}
+	if err := s.discoverDemand(ctx); err != nil {
+		return err
 	}
 	if err := s.resolveExecutionChoices(ctx); err != nil {
 		return err
@@ -269,6 +266,16 @@ func (s *Server) reconcile(ctx context.Context) error {
 		if wr.Phase == "boot" && (wr.DrainOperation != "" || v.Policy.Paused || !v.hasDemand(wr.Candidate)) {
 			retire = true
 		}
+		if unassignedOffer(wr) && (retire || expiredOffer(v, wr, now)) {
+			withdrawn, err := s.withdrawOffer(ctx, wr, now)
+			if err != nil {
+				return err
+			}
+			if withdrawn {
+				return nil // Reobserve after the exact registration is withdrawn.
+			}
+			continue // A busy or unconfirmed registration still owns capacity.
+		}
 		if retire {
 			if s.waitForFinalMetrics(wr, now) {
 				continue
@@ -313,7 +320,7 @@ func (s *Server) reconcile(ctx context.Context) error {
 				expired = true
 			}
 		}
-		if (ob.Target > desired || expired) && settled(m) {
+		if m.ID != "" && (ob.Target > desired || expired) && settled(m) {
 			if err := s.provider.Delete(ctx, m); err != nil {
 				return err
 			}
@@ -647,6 +654,7 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 				return errNoDemand
 			}
 			w.RunnerName = name
+			w.RunnerGroupID = s.cfg.RunnerGroupID
 			w.Phase = "claiming"
 			w.Seen = now
 			return recordWorkerEvent(w, j, "registration_requested", now, "controller", "Requested JIT registration")
@@ -738,12 +746,16 @@ func (s *Server) worker(ctx context.Context, e contract.WorkerEvent) (contract.W
 					if err != nil {
 						return err
 					}
-					if job.Status == "in_progress" && !job.CancelRequested {
-						rec := recoveryCandidate{JobID: job.ID, WorkerID: w.InstanceID, Project: s.cfg.Project, RunID: job.RunID, Attempt: job.Attempt, DetectedAt: now, Status: "waiting"}
+					if job.Status == "in_progress" && workerOwnsJob(w, job) && !job.CancelRequested {
+						rec := recoveryCandidate{JobID: job.ID, WorkerID: w.InstanceID, RunnerID: w.RunnerID, RunnerName: w.RunnerName, Generation: w.Generation, Project: s.cfg.Project, RunID: job.RunID, Attempt: job.Attempt, DetectedAt: now, Status: "waiting"}
 						if err := recordWorkerEvent(w, j, "worker_lost", now, "worker", "Supervisor shutdown interrupted an assigned running job"); err != nil {
 							return err
 						}
 						return recoveryEvent(st, j, rec, "recovery_waiting", "Waiting for worker removal and terminal GitHub outcome", now, false)
+					}
+					if job.Status == "in_progress" && plausibleWorkerIdentity(w, job) {
+						w.AbsentIdentityPending = true
+						return recordWorkerEvent(w, j, "runner_identity_pending", now, "controller", "Awaiting GitHub's exact runner identity after supervisor interruption")
 					}
 				}
 				return nil

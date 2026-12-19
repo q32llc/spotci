@@ -18,9 +18,18 @@ type containerRegistration struct {
 	JobID         int64
 	RunnerName    string
 	RunnerID      int64
+	RunnerGroupID int64
 	Seen          time.Time
 	Registered    bool
 	StopOperation string
+}
+
+func (r containerRegistration) runnerReference(defaultGroup int64) RunnerReference {
+	group := r.RunnerGroupID
+	if group == 0 {
+		group = defaultGroup
+	}
+	return RunnerReference{ID: r.RunnerID, Name: r.RunnerName, GroupID: group}
 }
 
 func ensureContainerState(st *state) {
@@ -180,7 +189,7 @@ func (s *Server) containerPoll(ctx context.Context, host ContainerHostConfig, kn
 			if !ok {
 				return errors.New("container reservation could not be claimed")
 			}
-			registration = containerRegistration{Identity: claimed.Identity, JobID: current.ID, RunnerName: containerRunnerName(claimed.Identity), Seen: now}
+			registration = containerRegistration{Identity: claimed.Identity, JobID: current.ID, RunnerName: containerRunnerName(claimed.Identity), RunnerGroupID: s.cfg.Containers.RunnerGroupID, Seen: now}
 			st.ContainerRegistrations[registration.Identity.Key()] = registration
 			current.Execution.SlotID = registration.Identity.Key()
 			current.Execution.HostID = host.ID
@@ -215,7 +224,7 @@ func (s *Server) containerPoll(ctx context.Context, host ContainerHostConfig, kn
 		// Never issue a second JIT listener for an uncertain registration.
 		// Remove the deterministic registration before marking the slot absent;
 		// no JIT was returned to the host on this failed request.
-		if removeErr := s.github.Remove(ctx, registration.RunnerName); removeErr != nil {
+		if removeErr := s.removeContainerRegistration(ctx, registration); removeErr != nil {
 			return out, removeErr
 		}
 		return out, s.store.Update(ctx, func(st *state, j jobs) error {
@@ -269,7 +278,7 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 	}
 	identity := slotIdentity(*event.Identity)
 	now := s.now()
-	var remove string
+	var remove containerRegistration
 	err := s.store.Update(ctx, func(st *state, j jobs) error {
 		ensureContainerState(st)
 		registration, ok := st.ContainerRegistrations[identity.Key()]
@@ -343,7 +352,7 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 			if slot.RuntimeID != "" && slot.RuntimeID != event.RuntimeID {
 				return errors.New("container release identity mismatch")
 			}
-			remove = registration.RunnerName
+			remove = registration
 		default:
 			return errors.New("unknown container event")
 		}
@@ -352,8 +361,8 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 	if err != nil {
 		return out, err
 	}
-	if remove != "" {
-		if err = s.github.Remove(ctx, remove); err != nil {
+	if remove.RunnerName != "" || remove.RunnerID != 0 {
+		if err = s.removeContainerRegistration(ctx, remove); err != nil {
 			return out, err
 		}
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
@@ -377,7 +386,7 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 			}
 			// Preserve delayed GitHub assignment correlation without retaining
 			// the active slot ledger indefinitely in the pool entity.
-			wr := worker{InstanceID: host.ID, Name: host.InstanceName, Generation: int64(identity.Generation), RunnerName: registration.RunnerName, RunnerID: registration.RunnerID, Candidate: job.ID, Assigned: job.ID, Phase: "retire", Seen: now}
+			wr := worker{InstanceID: host.ID, Name: host.InstanceName, Generation: int64(identity.Generation), RunnerName: registration.RunnerName, RunnerID: registration.RunnerID, RunnerGroupID: registration.RunnerGroupID, Candidate: job.ID, Assigned: job.ID, Phase: "retire", Seen: now}
 			if registration.RunnerName != "" {
 				if err = j.PutWorker(wr); err != nil {
 					return err
@@ -390,7 +399,7 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 			return j.Put(job)
 		})
 	}
-	if err == nil && remove != "" {
+	if err == nil && (remove.RunnerName != "" || remove.RunnerID != 0) {
 		_ = s.dispatchPending(ctx)
 	}
 	return out, err
@@ -398,19 +407,16 @@ func (s *Server) containerEvent(ctx context.Context, host ContainerHostConfig, e
 
 func associateContainer(st *state, job *contract.Job, now time.Time) bool {
 	for key, registration := range st.ContainerRegistrations {
-		if registration.RunnerName != job.RunnerName {
+		if !runnerMatches(*job, registration.RunnerID, registration.RunnerName) {
 			continue
 		}
-		if registration.JobID != job.ID || (registration.RunnerID != 0 && job.RunnerID != 0 && registration.RunnerID != job.RunnerID) {
+		if registration.JobID != job.ID {
 			job.Events = addEvent(job.Events, "executor_scope_mismatch", now, "controller", "Unexpected GitHub assignment to restricted container route; slot stop requested")
 			st.ContainerLedger.Stop(registration.Identity, now)
 			return true
 		}
 		job.InstanceID = registration.Identity.HostID
 		job.Generation = int64(registration.Identity.Generation)
-		if job.RunnerID == 0 {
-			job.RunnerID = registration.RunnerID
-		}
 		if job.Status == "completed" && job.Conclusion == "cancelled" {
 			st.ContainerLedger.Stop(registration.Identity, now)
 		}
@@ -418,6 +424,12 @@ func associateContainer(st *state, job *contract.Job, now time.Time) bool {
 		return true
 	}
 	return false
+}
+
+func containerOwnsJob(registration containerRegistration, job contract.Job) bool {
+	return registration.JobID == job.ID && job.InstanceID == registration.Identity.HostID &&
+		job.Generation == int64(registration.Identity.Generation) &&
+		runnerMatches(job, registration.RunnerID, registration.RunnerName)
 }
 
 // The root-owned host polls with its durable journal inventory. A claimed
@@ -450,7 +462,7 @@ func (s *Server) reapMissingContainerSlots(ctx context.Context, host ContainerHo
 		return err
 	}
 	for _, r := range missing {
-		if err := s.github.Remove(ctx, r.RunnerName); err != nil {
+		if err := s.removeContainerRegistration(ctx, r); err != nil {
 			return err
 		}
 		if err := s.store.Update(ctx, func(st *state, j jobs) error {
@@ -488,8 +500,8 @@ func (s *Server) reapMissingContainerSlots(ctx context.Context, host ContainerHo
 			delete(st.ContainerRegistrations, r.Identity.Key())
 			delete(st.ContainerLedger.Slots, r.Identity.Key())
 			delete(st.ContainerLedger.Jobs, r.Identity.JobKey)
-			if slot.RuntimeID != "" && job.Status == "in_progress" && job.RunnerName == r.RunnerName && !job.CancelRequested {
-				return s.recordContainerRecovery(st, j, job, r, now)
+			if slot.RuntimeID != "" && job.Status == "in_progress" && containerOwnsJob(current, job) && !job.CancelRequested {
+				return s.recordContainerRecovery(st, j, job, current, now)
 			}
 			return j.Put(job)
 		}); err != nil {
@@ -592,11 +604,11 @@ func (s *Server) reconcileContainerHost(ctx context.Context) error {
 				return s.store.Update(ctx, func(st *state, _ jobs) error { st.ContainerRequestedAt = now; return nil })
 			}
 			if now.Sub(requested) > 8*time.Minute {
-				if len(observed.Instances) == 0 {
+				if onlyFailedPlaceholders(observed) {
 					return s.containerProvider.Resize(ctx, 0)
 				}
 				instance := observed.Instances[0]
-				if now.Sub(seen[instance.ID]) > 5*time.Minute && instance.Settled() {
+				if instance.ID != "" && now.Sub(seen[instance.ID]) > 5*time.Minute && instance.Settled() {
 					return s.containerProvider.Delete(ctx, instance)
 				}
 			}
@@ -610,11 +622,11 @@ func (s *Server) reconcileContainerHost(ctx context.Context) error {
 			return nil
 		})
 	}
-	if len(observed.Instances) == 0 {
+	if onlyFailedPlaceholders(observed) {
 		return s.containerProvider.Resize(ctx, 0)
 	}
 	instance := observed.Instances[0]
-	if instance.Settled() {
+	if instance.ID != "" && instance.Settled() {
 		return s.containerProvider.Delete(ctx, instance)
 	}
 	return nil
@@ -650,7 +662,7 @@ func (s *Server) recoverAbsentContainerHosts(ctx context.Context, observed Obser
 				if err != nil {
 					return err
 				}
-				st.ContainerAbsentAssigned[registration.Identity.Key()] = job.Status == "in_progress" && job.RunnerName == registration.RunnerName && !job.CancelRequested
+				st.ContainerAbsentAssigned[registration.Identity.Key()] = job.Status == "in_progress" && containerOwnsJob(registration, job) && !job.CancelRequested
 			}
 			if now.Sub(since) >= 2*time.Minute {
 				lost = append(lost, registration)
@@ -661,7 +673,7 @@ func (s *Server) recoverAbsentContainerHosts(ctx context.Context, observed Obser
 		return err
 	}
 	for _, registration := range lost {
-		if err := s.github.Remove(ctx, registration.RunnerName); err != nil {
+		if err := s.removeContainerRegistration(ctx, registration); err != nil {
 			return err
 		}
 		if err := s.store.Update(ctx, func(st *state, j jobs) error {
@@ -702,8 +714,8 @@ func (s *Server) recoverAbsentContainerHosts(ctx context.Context, observed Obser
 			delete(st.ContainerAbsent, registration.Identity.HostID)
 			assigned := st.ContainerAbsentAssigned[registration.Identity.Key()]
 			delete(st.ContainerAbsentAssigned, registration.Identity.Key())
-			if assigned && !job.CancelRequested && job.Conclusion != "success" {
-				return s.recordContainerRecovery(st, j, job, registration, now)
+			if assigned && containerOwnsJob(current, job) && !job.CancelRequested && job.Conclusion != "success" {
+				return s.recordContainerRecovery(st, j, job, current, now)
 			}
 			return j.Put(job)
 		}); err != nil {
@@ -718,6 +730,6 @@ func (s *Server) recordContainerRecovery(st *state, j jobs, job contract.Job, re
 	if err := j.Put(job); err != nil {
 		return err
 	}
-	rec := recoveryCandidate{JobID: job.ID, WorkerID: registration.Identity.HostID, Project: s.cfg.Project, RunID: job.RunID, Attempt: job.Attempt, DetectedAt: now, Status: "waiting"}
+	rec := recoveryCandidate{JobID: job.ID, WorkerID: registration.Identity.HostID, RunnerID: registration.RunnerID, RunnerName: registration.RunnerName, Generation: int64(registration.Identity.Generation), Project: s.cfg.Project, RunID: job.RunID, Attempt: job.Attempt, DetectedAt: now, Status: "waiting"}
 	return recoveryEvent(st, j, rec, "recovery_waiting", "Waiting for GitHub to report a terminal job and run", now, false)
 }

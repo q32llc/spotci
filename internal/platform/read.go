@@ -271,7 +271,7 @@ func (s *Server) fleetHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.now().UTC()
 	p := s.describePool(v, now)
-	out := contract.FleetSummary{ObservedAt: now, Health: "healthy", Project: s.cfg.Project, InstallationID: s.cfg.InstallationID,
+	out := contract.FleetSummary{RunnerParity: parityAt(v.RunnerParity, now), ObservedAt: now, Health: "healthy", Project: s.cfg.Project, InstallationID: s.cfg.InstallationID,
 		Pool: p, Running: p.Running, Queued: p.Queued, Recent: []contract.JobSummary{}, Attention: []contract.Explanation{}}
 	if p.SourceObservedAt == nil || now.Sub(*p.SourceObservedAt) > 2*time.Minute {
 		out.Health = "degraded"

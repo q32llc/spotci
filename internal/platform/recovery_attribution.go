@@ -20,7 +20,7 @@ type executionEvidence struct {
 // Only a complete lifecycle and a runner identity establish an execution.
 func observedExecution(job contract.Job) (executionEvidence, bool) {
 	e := executionEvidence{runnerID: job.RunnerID, runnerName: job.RunnerName}
-	if job.Status != "completed" || (e.runnerID <= 0 && e.runnerName == "") {
+	if job.Status != "completed" || e.runnerID <= 0 || e.runnerName == "" {
 		return e, false
 	}
 	for _, event := range job.Events {

@@ -52,6 +52,7 @@ Useful read-only MCP tools: whoami, doctor, fleet_summary, list_jobs, explain_jo
 ## Diagnose and make improvements
 
 - Explain waiting jobs and check pool limits, worker availability, regional capacity, and failure or interruption evidence. Use GitHub and the selected cloud's read tools for additional context when authorized.
+- Compare GitHub registrations, recorded workers and cloud capacity using `spotci doctor --json` or the MCP doctor tool. Inspect `runner_parity`, including observation age and exact discrepancies. Investigate unmatched runners, and report partial or stale evidence before recommending changes.
 - On installations with adaptive sizing, use sizing measurements to compare worker choices. Inspect requested and actual worker, CPU, peak memory, evidence quality, estimated cost and the next sizing decision. Measure time and cost per successful job before and after an optimization.
 - SpotCI exposes temporary capacity changes, pause/resume, graceful runner drain and workflow cancellation. Workload sizing controls require an installation with adaptive sizing. Agents can preview actions and commit approved changes through the CLI or an MCP connection granted spotci.write. An operator must review the affected jobs, capacity and expiry and explicitly authorize each change. For example:
 

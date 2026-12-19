@@ -42,8 +42,8 @@ type tool struct {
 
 var catalog = []tool{
 	{"whoami", "Report the authenticated identity and installation.", "/v1/whoami", "", nil},
-	{"doctor", "Check access and observation freshness.", "/v1/doctor", "", nil},
-	{"fleet_summary", "Current work, oldest waiting job, pool limits and recent outcomes.", "/v1/fleet", "", nil},
+	{"doctor", "Check access, observation freshness and runner inventory parity.", "/v1/doctor", "", nil},
+	{"fleet_summary", "Current work, oldest waiting job, pool limits, runner inventory parity and recent outcomes.", "/v1/fleet", "", nil},
 	{"list_jobs", "List jobs with stable cursor pagination.", "/v1/jobs", "", []string{"repository", "run_id", "attempt", "status", "pool", "limit", "cursor"}},
 	{"explain_job", "Explain the observed state and constraints of a GitHub job. Omit job_id to diagnose the oldest waiting job.", "/v1/jobs/", "job_id", nil},
 	{"get_timeline", "Retrieve lifecycle observations, executor choice and available resource/cost evidence for a GitHub job.", "/v1/jobs/", "job_id", nil},

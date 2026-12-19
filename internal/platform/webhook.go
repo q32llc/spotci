@@ -104,7 +104,7 @@ func (s *Server) webhook(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, "installation denied")
 		return
 	}
-	if !hook.Repository.Private || !strings.EqualFold(hook.Repository.FullName, s.cfg.Repository) || (!hasLabel(hook.Job.Labels, "spotci") && containerRouteLabel(hook.Job.Labels) == "") || !hasLabel(hook.Job.Labels, "self-hosted") {
+	if !hook.Repository.Private || !strings.EqualFold(hook.Repository.FullName, s.cfg.Repository) || !admittedLabels(hook.Job.Labels) {
 		w.WriteHeader(204)
 		return
 	}

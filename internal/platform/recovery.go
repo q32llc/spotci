@@ -117,7 +117,7 @@ func (s *Server) markLost(ctx context.Context, wr *worker, now time.Time) (bool,
 		if w == nil || w.Generation != wr.Generation {
 			return nil
 		}
-		if w.Phase == "lost" || w.Phase == "retire" && w.AbsentAt.IsZero() {
+		if w.Phase == "lost" || w.Phase == "retire" && w.AbsentAt.IsZero() && !w.AbsentIdentityPending {
 			confirmed = true
 			return nil
 		}
@@ -128,12 +128,38 @@ func (s *Server) markLost(ctx context.Context, wr *worker, now time.Time) (bool,
 				if err != nil {
 					return err
 				}
-				w.AbsentWhileRunning = job.Status == "in_progress"
+				wasRunning := job.Status == "in_progress" || w.AbsentIdentityPending
+				w.AbsentWhileRunning = wasRunning && workerOwnsJob(w, job) && !job.CancelRequested
+				w.AbsentIdentityPending = wasRunning && !w.AbsentWhileRunning && plausibleWorkerIdentity(w, job)
+				if w.AbsentIdentityPending {
+					if err := recordWorkerEvent(w, j, "runner_identity_pending", now, "controller", "Awaiting GitHub's exact runner identity before deciding loss recovery"); err != nil {
+						return err
+					}
+				}
 			}
 			return recordWorkerEvent(w, j, "worker_missing", now, "provider", "First observation of worker absence")
 		}
 		if now.Sub(w.AbsentAt) < 5*time.Second {
 			return nil
+		}
+		if w.AbsentIdentityPending {
+			job, err := j.Get(w.Assigned)
+			if err != nil {
+				return err
+			}
+			if workerOwnsJob(w, job) && !job.CancelRequested {
+				w.AbsentWhileRunning = true
+			} else if plausibleWorkerIdentity(w, job) && now.Sub(w.AbsentAt) < 30*time.Second {
+				// Known-job refresh follows this reconciliation pass. Give a
+				// legacy partial identity or transient observation time to
+				// obtain an exact GitHub match before releasing the record.
+				return nil
+			} else {
+				if err := recordWorkerEvent(w, j, "loss_identity_unconfirmed", now, "controller", "Worker loss confirmed, but GitHub runner identity could not establish job ownership"); err != nil {
+					return err
+				}
+			}
+			w.AbsentIdentityPending = false
 		}
 		confirmed = true
 		w.Phase = "lost"
@@ -152,16 +178,22 @@ func (s *Server) markLost(ctx context.Context, wr *worker, now time.Time) (bool,
 		if err != nil {
 			return err
 		}
-		if job.Status == "completed" && job.Conclusion == "success" {
+		if !workerOwnsJob(w, job) || job.Status == "completed" && job.Conclusion == "success" || job.CancelRequested {
 			return nil
 		}
-		rec := recoveryCandidate{JobID: job.ID, WorkerID: w.InstanceID, Project: s.cfg.Project, RunID: job.RunID, Attempt: job.Attempt, DetectedAt: now, Status: "waiting"}
+		rec := recoveryCandidate{JobID: job.ID, WorkerID: w.InstanceID, RunnerID: w.RunnerID, RunnerName: w.RunnerName, Generation: w.Generation, Project: s.cfg.Project, RunID: job.RunID, Attempt: job.Attempt, DetectedAt: now, Status: "waiting"}
 		if err := recordWorkerEvent(w, j, "worker_lost", now, "provider", "Assigned worker absent from consecutive observations after observed execution"); err != nil {
 			return err
 		}
 		return recoveryEvent(st, j, rec, "recovery_waiting", "Waiting for GitHub to report a terminal job and run", now, false)
 	})
 	return confirmed, err
+}
+
+func plausibleWorkerIdentity(w *worker, job contract.Job) bool {
+	return !job.CancelRequested && w.Assigned == job.ID &&
+		(job.RunnerName == "" || job.RunnerName == w.RunnerName) &&
+		(job.RunnerID <= 0 || w.RunnerID <= 0 || job.RunnerID == w.RunnerID)
 }
 func recoveryEvent(st *state, j jobs, rec recoveryCandidate, kind, detail string, now time.Time, finished bool) error {
 	job, err := j.Get(rec.JobID)
@@ -299,6 +331,23 @@ func (s *Server) reconcileRecovery(ctx context.Context) error {
 			}
 			continue
 		}
+		rec, identityConfirmed, err := s.confirmRecoveryIdentity(ctx, rec, job, now)
+		if err != nil {
+			return err
+		}
+		if !identityConfirmed {
+			if err := s.store.Update(ctx, func(_ *state, j jobs) error {
+				current, err := j.Get(rec.JobID)
+				if err != nil {
+					return err
+				}
+				current.Events = addEvent(current.Events, "recovery_identity_pending", now, "controller", "Recovery waits for exact GitHub and worker registration identity")
+				return j.Put(current)
+			}); err != nil {
+				return err
+			}
+			continue
+		}
 		latest, err := api.Run(ctx, rec.RunID)
 		if err != nil {
 			slog.Warn("GitHub recovery revalidation unavailable", "error", err)
@@ -315,6 +364,13 @@ func (s *Server) reconcileRecovery(ctx context.Context) error {
 		claimed := false
 		err = s.store.Update(ctx, func(st *state, j jobs) error {
 			claimed = false
+			current, err := j.Get(rec.JobID)
+			if err != nil {
+				return err
+			}
+			if !rec.ownsJob(current) || current.CancelRequested || current.Status != "completed" || current.Conclusion != "failure" {
+				return nil
+			}
 			var prior int64
 			if err := j.GetMeta(retryKind, key, &prior); err == nil {
 				return recoveryEvent(st, j, rec, "recovery_suppressed", "Run already used its automatic retry", now, true)

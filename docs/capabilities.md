@@ -33,6 +33,7 @@ AWS jobs may wait for Spot capacity. Configure eligible equivalent instance type
 | Browser console | Google sign-in through IAP | Cognito sign-in through the installation's gateway |
 | Remote MCP | Optional Google OAuth endpoint | Cognito OAuth endpoint at the installation's gateway |
 | Jobs, timelines and queue diagnosis | Shared job, runner and pool inspection interfaces | Shared inspection interfaces for the configured EC2 fleet |
+| Runner parity | Compare Compute Engine workers, configured container slots and GitHub registrations | Compare EC2 workers and GitHub registrations |
 | Operator actions | Preview and confirm capacity changes, pause/resume, runner drain, workflow cancellation and supported sizing or container-slot changes | Shared preview and confirmation interfaces for capacity changes, pause/resume, runner drain and workflow cancellation |
 | Scoped offline diagnostics | Collect from Datastore and inspect or regenerate archives locally | Collect from DynamoDB and inspect or regenerate archives locally |
 | Release lifecycle | Verified release installation, upgrade, rollback and teardown with explicit retention choices | Signed release installation, upgrade, rollback and teardown commands with explicit retention choices |

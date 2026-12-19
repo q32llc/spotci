@@ -51,6 +51,8 @@ Local CLI and MCP requests use the authenticated AWS controller endpoint. Use th
 
 Ask “Why is my oldest job waiting?” Compare the reported waiting job with the console Overview or `spotci jobs explain` using the corresponding provider and identity settings. A failed identity check requires selecting the correct profile or signing in again. Stale observations and missing lifecycle events must be reported explicitly.
 
+Ask “Do my runners match across GitHub, SpotCI and the cloud?” Run `spotci doctor --json` or call the MCP `doctor` tool. Review `runner_parity.status`, the observation age and the exact discrepancies. Treat partial or stale inventory as unknown and investigate unmatched registrations before changing capacity.
+
 ## Confirm operator actions
 
 Remote agents use the read and write permissions of the selected identity. An operator can reconnect with the `spotci.write` scope and the installation's consent flow for changes. Viewers can inspect queue and audit history.

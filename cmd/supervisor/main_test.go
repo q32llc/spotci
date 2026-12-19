@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -168,5 +172,87 @@ func TestAlternateProviderLifecycle(t *testing.T) {
 	}
 	if launches != 1 || !reflect.DeepEqual(events, []string{"boot", "claim", "exit"}) {
 		t.Fatalf("unexpected lifecycle: launches=%d events=%v", launches, events)
+	}
+}
+
+func TestJournalPersistenceFailureRetiresBeforeClaim(t *testing.T) {
+	s, events, launches := fakeSupervisor(t, http.StatusOK, contract.WorkerResponse{Generation: 1, Action: "run", JIT: "jit-token", RunnerName: "runner-1"})
+	parent := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(parent, []byte("occupied"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s.journal = filepath.Join(parent, "claim")
+	if err := s.run(context.Background()); err == nil {
+		t.Fatal("failed journal allowed claim")
+	}
+	if *launches != 0 || !reflect.DeepEqual(*events, []string{"exit"}) {
+		t.Fatalf("journal failure did not fence runner: %d %v", *launches, *events)
+	}
+}
+
+func TestInterruptedRunnerRetiresWithFreshRequestContext(t *testing.T) {
+	s, events, _ := fakeSupervisor(t, http.StatusOK, contract.WorkerResponse{Generation: 1, Action: "run", JIT: "jit-token", RunnerName: "runner-1"})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s.launch = func(runnerCtx context.Context, _ string) error {
+		cancel()
+		<-runnerCtx.Done()
+		return runnerCtx.Err()
+	}
+	base := s.client.Transport
+	s.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Context().Err() != nil {
+			t.Errorf("worker request used canceled context: %v", r.Context().Err())
+		}
+		return base.RoundTrip(r)
+	})
+	if err := s.run(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	if !reflect.DeepEqual(*events, []string{"boot", "claim", "interrupted"}) {
+		t.Fatalf("unexpected interruption delivery: %v", *events)
+	}
+}
+
+func TestDefiniteClaimRefusalAndRetirementDeliveryRetried(t *testing.T) {
+	s, events, launches := fakeSupervisor(t, http.StatusOK, contract.WorkerResponse{Generation: 1, Action: "run", JIT: "jit-token", RunnerName: "runner-1"})
+	base := s.client.Transport
+	var claimRefusals, exitFailures int
+	s.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == contract.WorkerPath {
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				return nil, err
+			}
+			r.Body.Close()
+			r.Body = io.NopCloser(bytes.NewReader(raw))
+			var event contract.WorkerEvent
+			if err := json.Unmarshal(raw, &event); err != nil {
+				return nil, err
+			}
+			status := 0
+			if event.Kind == "claim" && claimRefusals == 0 {
+				claimRefusals++
+				status = http.StatusServiceUnavailable
+			}
+			if event.Kind == "exit" && exitFailures == 0 {
+				exitFailures++
+				status = http.StatusBadGateway
+			}
+			if status != 0 {
+				*events = append(*events, event.Kind)
+				rec := httptest.NewRecorder()
+				rec.WriteHeader(status)
+				return rec.Result(), nil
+			}
+		}
+		return base.RoundTrip(r)
+	})
+	if err := s.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if *launches != 1 || claimRefusals != 1 || exitFailures != 1 ||
+		!reflect.DeepEqual(*events, []string{"boot", "claim", "claim", "exit", "exit"}) {
+		t.Fatalf("unexpected retry lifecycle: launches=%d events=%v", *launches, *events)
 	}
 }

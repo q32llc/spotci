@@ -3,6 +3,7 @@ package platform
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -83,10 +84,34 @@ func githubStageFacts(in contract.Job, at time.Time, source string) []contract.E
 }
 
 func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, source string) error {
+	// Group lookup is only needed for rare historical/ambiguous records, and
+	// only during authoritative GitHub API refresh. Keep webhook admission
+	// independent of GitHub request availability.
+	var unresolved *unresolvedRegistration
+	err := s.observeJobState(ctx, in, at, source, &unresolved)
+	if err != nil || unresolved == nil {
+		return err
+	}
+	resolved, err := s.resolveObservedRunner(ctx, *unresolved, in.RunnerID)
+	if err != nil {
+		slog.Warn("Could not confirm historical runner identity", "error", err)
+		return nil
+	}
+	if resolved {
+		return s.observeJobState(ctx, in, at, source, nil)
+	}
+	return nil
+}
+
+func (s *Server) observeJobState(ctx context.Context, in contract.Job, at time.Time, source string, unresolved **unresolvedRegistration) error {
 	s.cfg.normalizeJobLocations(&in)
 	facts := githubStageFacts(in, at, source)
 	return s.store.Update(ctx, func(st *state, j jobs) error {
+		if unresolved != nil {
+			*unresolved = nil
+		}
 		in := in
+		incoming := in
 		observed := at.UTC()
 		in.ObservedAt = &observed
 		old, err := j.Get(in.ID)
@@ -106,12 +131,6 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			if rank(old.Status) > rank(in.Status) {
 				in.Status = old.Status
 				in.Conclusion = old.Conclusion
-				if old.RunnerID != 0 {
-					in.RunnerID = old.RunnerID
-				}
-				if old.RunnerName != "" {
-					in.RunnerName = old.RunnerName
-				}
 			}
 			if old.Status == "completed" && old.Conclusion != "" {
 				in.Conclusion = old.Conclusion
@@ -155,12 +174,6 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			if in.GitHubURL == "" {
 				in.GitHubURL = old.GitHubURL
 			}
-			if in.RunnerID == 0 {
-				in.RunnerID = old.RunnerID
-			}
-			if in.RunnerName == "" {
-				in.RunnerName = old.RunnerName
-			}
 			if in.Conclusion == "" {
 				in.Conclusion = old.Conclusion
 			}
@@ -168,16 +181,17 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 			in.Events = nil
 			in.Execution = initialExecution(in.Labels)
 		}
+		conflict := mergeRunnerIdentity(&in, incoming, old)
 		for _, fact := range facts {
 			if fact.Kind == "finished" {
 				fact.Detail = in.Conclusion
 			}
 			in.Events = mergeStage(in.Events, fact)
 		}
-		if in.RunnerName != "" && rank(in.Status) >= 2 {
+		if !conflict && in.RunnerIdentityObserved && rank(in.Status) >= 2 {
 			var matching *worker
 			for _, wr := range st.Workers {
-				if wr.RunnerName == in.RunnerName {
+				if runnerMatches(in, wr.RunnerID, wr.RunnerName) {
 					matching = wr
 					break
 				}
@@ -211,6 +225,13 @@ func (s *Server) observeJob(ctx context.Context, in contract.Job, at time.Time, 
 					if err := j.PutWorker(wr); err != nil {
 						return err
 					}
+				} else if unresolved != nil && (source == "github API" || source == discoverySource) &&
+					incoming.RunnerID == in.RunnerID && incoming.RunnerName == in.RunnerName {
+					var archived *worker
+					if err == nil {
+						archived = &wr
+					}
+					*unresolved = s.unresolvedRegistration(st, in, archived)
 				}
 			}
 		}
@@ -239,17 +260,66 @@ func associateWorker(job *contract.Job, wr *worker) bool {
 	if wr.Assigned != 0 && wr.Assigned != job.ID {
 		return false
 	}
-	if wr.RunnerID != 0 && job.RunnerID != 0 && wr.RunnerID != job.RunnerID {
+	if !runnerMatches(*job, wr.RunnerID, wr.RunnerName) {
 		return false
 	}
 	wr.Assigned = job.ID
 	job.InstanceID = wr.InstanceID
 	job.Generation = wr.Generation
-	if job.RunnerID == 0 {
-		job.RunnerID = wr.RunnerID
-	}
 	for _, e := range wr.Events {
 		job.Events = addEvent(job.Events, e.Kind, e.At, e.Source, e.Detail)
 	}
 	return true
+}
+
+// Only an actual GitHub observation containing both fields establishes the
+// runner identity. Partial observations can retain established facts but may
+// never assemble a new identity from independently missing fields.
+func mergeRunnerIdentity(out *contract.Job, incoming, old contract.Job) bool {
+	hasPair := incoming.RunnerID > 0 && incoming.RunnerName != ""
+	oldPair := old.RunnerIdentityObserved && old.RunnerID > 0 && old.RunnerName != ""
+	conflict := (incoming.RunnerID > 0 && old.RunnerID > 0 && incoming.RunnerID != old.RunnerID) ||
+		(incoming.RunnerName != "" && old.RunnerName != "" && incoming.RunnerName != old.RunnerName)
+	if oldPair {
+		out.RunnerID, out.RunnerName = old.RunnerID, old.RunnerName
+		out.RunnerIdentityObserved = true
+		out.RunnerIdentityConflict = old.RunnerIdentityConflict
+		if conflict && rank(incoming.Status) >= rank(old.Status) {
+			out.RunnerIdentityConflict = true
+		}
+		if hasPair && !conflict {
+			out.RunnerIdentityConflict = false
+		}
+		return conflict || out.RunnerIdentityConflict
+	}
+	out.RunnerIdentityObserved = hasPair
+	out.RunnerIdentityConflict = false
+	if hasPair {
+		out.RunnerID, out.RunnerName = incoming.RunnerID, incoming.RunnerName
+		if conflict {
+			out.InstanceID, out.Generation = "", 0
+		}
+		return false
+	}
+	if conflict {
+		out.InstanceID, out.Generation = "", 0
+		return true
+	}
+	if out.RunnerID == 0 {
+		out.RunnerID = old.RunnerID
+	}
+	if out.RunnerName == "" {
+		out.RunnerName = old.RunnerName
+	}
+	return false
+}
+
+func runnerMatches(job contract.Job, runnerID int64, runnerName string) bool {
+	return job.RunnerIdentityObserved && !job.RunnerIdentityConflict && runnerID > 0 && runnerName != "" &&
+		job.RunnerID == runnerID && job.RunnerName == runnerName
+}
+
+func workerOwnsJob(w *worker, job contract.Job) bool {
+	return w.Assigned == job.ID && job.InstanceID == w.InstanceID && job.Generation == w.Generation &&
+		runnerMatches(job, w.RunnerID, w.RunnerName)
 }

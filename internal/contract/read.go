@@ -96,6 +96,7 @@ type Explanation struct {
 }
 
 type FleetSummary struct {
+	RunnerParity   RunnerParity  `json:"runner_parity"`
 	ObservedAt     time.Time     `json:"observed_at"`
 	Health         string        `json:"health"`
 	Project        string        `json:"project"`

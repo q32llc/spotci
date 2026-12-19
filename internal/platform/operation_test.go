@@ -111,6 +111,9 @@ func commit(t *testing.T, s *Server, op contract.Operation, key string) contract
 func observe(t *testing.T, s *Server, g *actionGitHub, id, runID int64, attempt int, status, conclusion, runner string) {
 	t.Helper()
 	j := contract.Job{ID: id, InstallationID: s.cfg.InstallationID, Repository: s.cfg.Repository, RunID: runID, Attempt: attempt, Name: "job", Status: status, Conclusion: conclusion, RunnerName: runner}
+	if runner != "" {
+		j.RunnerID = 7
+	}
 	g.jobs[id] = j
 	if err := s.observeJob(context.Background(), j, s.now(), "test"); err != nil {
 		t.Fatal(err)
