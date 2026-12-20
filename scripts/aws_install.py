@@ -212,8 +212,14 @@ class Terraform:
     def call(self, *args, capture=False):
         return call(os.environ.get('TF', 'terraform'), '-chdir=' + str(self.root), *args, capture=capture)
 
-    def plan(self, apply, *args):
+    def plan(self, apply, *args, update_only=False):
         self.call('plan', '-input=false', '-var-file=' + str(self.values), '-out=' + str(self.plan_file), *args)
+        if update_only:
+            document = json.loads(self.call('show', '-json', str(self.plan_file), capture=True))
+            for resource in document.get('resource_changes', []):
+                actions = resource['change']['actions']
+                if resource['mode'] == 'managed' and actions not in (['no-op'], ['update']):
+                    raise ValueError('Purge preparation cannot create, replace or delete resources. Refresh the installation state and retry.')
         if apply:
             self.call('apply', '-input=false', str(self.plan_file))
 
@@ -231,6 +237,21 @@ def verify_ami(args, config, payload, revision):
     return call(*command, capture=True)
 
 
+def purge_targets(state):
+    # Only these existing resources require configuration changes before
+    # deletion. A retry must never recreate resources already removed.
+    candidates = {
+        'module.foundation.aws_dynamodb_table.pool',
+        'module.foundation.aws_s3_bucket.artifacts',
+        'module.foundation.aws_secretsmanager_secret.github_key',
+        'module.foundation.aws_secretsmanager_secret.webhook',
+    }
+    resources = json.loads(state.read_text()).get('resources', [])
+    existing = {f"{resource.get('module')}.{resource['type']}.{resource['name']}"
+                for resource in resources if resource['mode'] == 'managed' and resource.get('instances')}
+    return ['-target=' + address for address in sorted(candidates & existing)]
+
+
 def install(args, config, payload, manifest, directory, work):
     image = verify_ami(args, config, payload, manifest['revision'])
     values = dict(config, worker_ami=image, controller_zip=str(payload / 'controller.zip'),
@@ -242,7 +263,13 @@ def install(args, config, payload, manifest, directory, work):
         if args.retention == 'retain-data':
             tf.plan(args.apply, '-destroy', '-target=module.workers', '-target=module.runtime')
         else:
-            tf.plan(args.apply, '-target=module.foundation')
+            # Refresh the state before selecting remaining protected resources
+            # when resuming an interrupted or partially failed destroy.
+            if args.apply:
+                tf.plan(True, '-refresh-only')
+            targets = purge_targets(directory / 'terraform.tfstate')
+            if targets:
+                tf.plan(args.apply, *targets, update_only=True)
             tf.plan(args.apply, '-destroy')
         if args.apply:
             print('Remaining Terraform-managed resources:', flush=True)

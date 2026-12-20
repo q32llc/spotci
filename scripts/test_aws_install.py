@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from aws_install import (bind_installation, load_config, put_secret, Terraform, verify_controller_adoption,
-                         ChildCommands, InstallerInterrupted, validate_existing_state)
+                         ChildCommands, InstallerInterrupted, validate_existing_state, install)
 from aws_release import validate_aws
 
 
@@ -90,6 +90,43 @@ class AWSInstallTest(unittest.TestCase):
             self.assertIn('apply', call.call_args.args)
             self.assertEqual(call.call_args.args[-1], str(tf.plan_file))
             self.assertEqual(json.loads(tf.values.read_text()), {'region': 'us-east-1'})
+
+    @patch('aws_install.call')
+    def test_purge_preparation_rejects_resource_creation(self, call):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            root = directory / 'tf'
+            root.mkdir()
+            tf = Terraform(root, directory / 'state', {}, directory)
+            call.return_value = json.dumps({'resource_changes': [
+                {'mode': 'managed', 'change': {'actions': ['create']}}
+            ]})
+            with self.assertRaisesRegex(ValueError, 'cannot create'):
+                tf.plan(True, '-target=module.foundation.aws_s3_bucket.artifacts', update_only=True)
+            self.assertFalse(any('apply' in action.args for action in call.call_args_list))
+
+    @patch('aws_install.verify_ami', return_value='ami-example')
+    @patch('aws_install.Terraform')
+    def test_purge_resume_prepares_only_remaining_resources(self, terraform, verify_ami):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / 'terraform.tfstate').write_text(json.dumps({'resources': [
+                {'module': 'module.foundation', 'mode': 'managed', 'type': 'aws_dynamodb_table',
+                 'name': 'pool', 'instances': [{}]},
+                {'module': 'module.foundation', 'mode': 'managed', 'type': 'aws_s3_bucket',
+                 'name': 'artifacts', 'instances': []},
+                {'module': 'module.foundation', 'mode': 'managed', 'type': 'aws_vpc',
+                 'name': 'workers', 'instances': [{}]},
+            ]}))
+            args = argparse.Namespace(command='uninstall', retention='purge', apply=True)
+            install(args, self.config(), directory, {'revision': 'a'*40}, directory, directory)
+            plans = terraform.return_value.plan.call_args_list
+            self.assertEqual([action.args for action in plans], [
+                (True, '-refresh-only'),
+                (True, '-target=module.foundation.aws_dynamodb_table.pool'),
+                (True, '-destroy'),
+            ])
+            self.assertEqual(plans[1].kwargs, {'update_only': True})
 
     def test_interrupt_waits_for_child_state_save_and_never_runs_next_command(self):
         with tempfile.TemporaryDirectory() as tmp:
