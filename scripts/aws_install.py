@@ -263,11 +263,14 @@ def install(args, config, payload, manifest, directory, work):
         if args.retention == 'retain-data':
             tf.plan(args.apply, '-destroy', '-target=module.workers', '-target=module.runtime')
         else:
-            # Refresh the state before selecting remaining protected resources
-            # when resuming an interrupted or partially failed destroy.
-            if args.apply:
-                tf.plan(True, '-refresh-only')
-            targets = purge_targets(directory / 'terraform.tfstate')
+            state = directory / 'terraform.tfstate'
+            targets = purge_targets(state)
+            # Refresh only the protected resources that still need preparation.
+            # Refreshing the whole partially deleted graph could evaluate
+            # runtime configuration referring to roles already removed.
+            if args.apply and targets:
+                tf.plan(True, '-refresh-only', *targets)
+                targets = purge_targets(state)
             if targets:
                 tf.plan(args.apply, *targets, update_only=True)
             tf.plan(args.apply, '-destroy')

@@ -122,11 +122,24 @@ class AWSInstallTest(unittest.TestCase):
             install(args, self.config(), directory, {'revision': 'a'*40}, directory, directory)
             plans = terraform.return_value.plan.call_args_list
             self.assertEqual([action.args for action in plans], [
-                (True, '-refresh-only'),
+                (True, '-refresh-only', '-target=module.foundation.aws_dynamodb_table.pool'),
                 (True, '-target=module.foundation.aws_dynamodb_table.pool'),
                 (True, '-destroy'),
             ])
             self.assertEqual(plans[1].kwargs, {'update_only': True})
+
+    @patch('aws_install.verify_ami', return_value='ami-example')
+    @patch('aws_install.Terraform')
+    def test_purge_resume_skips_preparation_when_only_runtime_remains(self, terraform, verify_ami):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / 'terraform.tfstate').write_text(json.dumps({'resources': [
+                {'module': 'module.runtime', 'mode': 'managed', 'type': 'aws_cognito_user_pool',
+                 'name': 'operator', 'instances': [{}]},
+            ]}))
+            args = argparse.Namespace(command='uninstall', retention='purge', apply=True)
+            install(args, self.config(), directory, {'revision': 'a'*40}, directory, directory)
+            terraform.return_value.plan.assert_called_once_with(True, '-destroy')
 
     def test_interrupt_waits_for_child_state_save_and_never_runs_next_command(self):
         with tempfile.TemporaryDirectory() as tmp:
