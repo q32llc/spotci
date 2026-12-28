@@ -1,0 +1,24 @@
+name: Signed release downloads
+on:
+  release:
+    types: [published]
+  push:
+    branches: [main]
+    paths: [docs/download.md]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify public provider downloads
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # Release events point at a tag, while the guide tracks both providers on main.
+          ref: ${{ github.event_name == 'release' && github.event.repository.default_branch || github.sha }}
+          persist-credentials: false
+      - run: python3 scripts/smoke-release-downloads.py
